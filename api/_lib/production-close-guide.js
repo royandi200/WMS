@@ -208,12 +208,16 @@ function materialTextSegments(text, { allowImplicit = false } = {}) {
 
 function parseMaterialSegments(text, options = {}) {
   return materialTextSegments(text, options).map(segment => {
+    segment = segment.replace(/[,;.]?\s*(?:pero\s+)?no\s+(?:s[eé]|recuerdo|conozco|tengo)\s+(?:el\s+)?(?:n[uú]mero\s+de\s+)?lote[.!?]*\s*$/iu, '');
     const quantityMatch = segment.match(/^\s*(\d+(?:[.,]\d+)?|una|uno|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b\s*(?:und|unidad(?:es)?|gramos?|g)?\s*(?:de\s+)?/iu);
     const lot = segment.match(/\blote\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9_-]*)/iu)?.[1] || null;
-    const cause = cleanMaterialCause(segment.match(/\b(?:por|causa|motivo|debido a)\s+(.+?)(?=\s+ubicaci[oó]n\b|$)/iu)?.[1]);
-    const location = segment.match(/\bubicaci[oó]n\s*(?:es|:)?\s*([a-z]+\d+[a-z0-9-]*)\b/iu)?.[1] || null;
+    const cause = cleanMaterialCause(segment.match(/\b(?:por|porque|causa|motivo|debido a)\s+(.+?)(?=\s+ubicaci[oó]n\b|$)/iu)?.[1]);
+    const source = /\b(?:de|desde|en)\s+(?:la\s+)?(?:ubicaci[oó]n\s+)?([a-z]{1,5}\d{1,3})(?![\w-])/iu;
+    const location = segment.match(/\bubicaci[oó]n\s*(?:es|:)?\s*([a-z]+\d+[a-z0-9-]*)\b/iu)?.[1]
+      || source.exec(segment)?.[1] || null;
     const product = segment.slice(quantityMatch?.[0]?.length || 0)
-      .split(/\b(?:del?\s+)?lote\b|\b(?:por|causa|motivo|debido a|ubicaci[oó]n)\b/iu)[0]
+      .split(/\b(?:del?\s+)?lote\b|\b(?:por|porque|causa|motivo|debido a|ubicaci[oó]n)\b|\b(?:de|desde|en)\s+(?:la\s+)?[a-z]{1,5}\d{1,3}(?![\w-])/iu)[0]
+      .replace(/[,.;-]+\s*$/u, '')
       .replace(/^(?:de|del|la|el)\s+/iu, '').replace(/\s+y\s+(?:la|el)\s*$/iu, '')
       // «2 tapas sacadas del lote X», «1 liner tomado de…»: el participio no es parte del producto.
       .replace(/\s+(?:(?:que\s+)?(?:sacad|tomad|retirad|repuest|usad|cambiad|reemplazad)[oa]s?|que\s+(?:saqu[eé]|tom[eé]|us[eé]|retir[eé]|sali[oó]|salieron))(?:\s+(?:de|del))?\s*$/iu, '')
@@ -272,7 +276,8 @@ function materialFollowup(text) {
   const cause = cleanMaterialCause(raw.match(/\b(?:causa|motivo)(?:\s+(?:fue|es))?\s*(?:[:\-]|por)?\s+(.+?)(?=\s+y\s+(?:el\s+)?lote\b|[.;]|$)/iu)?.[1]?.trim()
     || raw.match(/\b(?:por|debido a)\s+(.+?)(?=\s+y\s+(?:el\s+)?lote\b|[.;]|$)/iu)?.[1]?.trim()
     || (/^(?:ruptura+|rotura|derrame|contaminacion|contaminación|defecto|caida|caída|daño|dano|despegue)$/iu.test(raw) ? raw : null));
-  const location = raw.match(/\b(?:ubicaci[oó]n\s*(?:es|:)?|(?:va|van|queda|quedan)?\s*(?:para|en|a)\s+(?:la\s+)?(?:ubicaci[oó]n\s+)?)\s*([a-z]+\d+[a-z0-9-]*)\b/iu)?.[1] || null;
+  const location = raw.match(/\b(?:ubicaci[oó]n\s*(?:es|:)?|(?:va|van|queda|quedan)?\s*(?:para|en|a)\s+(?:la\s+)?(?:ubicaci[oó]n\s+)?)\s*([a-z]+\d+[a-z0-9-]*)\b/iu)?.[1]
+    || raw.match(/\b(?:saqu[eé]|sacamos|tom[eé]|tomamos|salieron)\s+(?:de|desde)\s+(?:la\s+)?([a-z]{1,5}\d{1,3})(?![\w-])/iu)?.[1] || null;
   return { lote: lot, motivo: cause, ubicacion: location?.toUpperCase() || null };
 }
 
@@ -316,7 +321,8 @@ function lotChoicePrompt(choice) {
   ];
   if (start + LOT_OPTIONS_PER_PAGE < choice.options.length) lines.push('Di «más opciones» para ver los siguientes lotes.');
   if (choice.page > 0) lines.push('Di «opciones anteriores» para volver.');
-  lines.push('Si no aparece el lote físico, indica la ubicación correcta o pide conciliar inventario. El borrador no modifica inventario.');
+  lines.push('Si no sabes el lote, dime de qué ubicación lo tomaste. No elijas uno sin verificarlo. Si no puedes identificarlo, deja el cierre pendiente y concilia inventario.');
+  lines.push('El borrador no modifica inventario.');
   return lines.join('\n');
 }
 
@@ -938,6 +944,7 @@ async function applyMaterialReport(db, draft, order, text, params) {
     return;
   }
   if (noReplacements(text)) {
+    if (draft.materials.length) throw guideError('Ya hay reposiciones registradas. Indica qué partida quieres corregir o di «no hay más» si terminaste. No cambié el borrador.');
     draft.materials = [];
     draft.materialPending = null;
     draft.materialQueue = [];
@@ -988,6 +995,12 @@ async function applyMaterialReport(db, draft, order, text, params) {
       })(),
       ubicacion: said.ubicacion || groundedLocationHint(spokenSegments[index] || '', interpreted[index].ubicacion),
     })) : spoken;
+  await stageReportedMaterials(db, draft, order, incoming, materials, changedMaterial);
+  if (!incoming.length && draft.materialPending) await applyMaterialFollowup(db, draft, order, text);
+  promoteQueuedMaterial(draft);
+}
+
+async function stageReportedMaterials(db, draft, order, incoming, materials, changedMaterial = false) {
   const pendingBeforeMessage = draft.materialPending;
   for (const item of incoming) {
     const productTerm = String(item.producto || item.sku || item.id_item || '').trim();
@@ -1058,51 +1071,51 @@ async function applyMaterialReport(db, draft, order, text, params) {
       draft.materialsAnswered = false;
     }
   }
-  if (!incoming.length && draft.materialPending) {
-    const followup = materialFollowup(text);
-    const standaloneQuantity = quantity(text)
-      ?? quantity(new RegExp(`^${NUMBER}\\s*(?:und|unidad(?:es)?|uds?|g|gramos?)\\.?$`, 'u')
-        .exec(normalize(text))?.[1]);
-    if (standaloneQuantity != null && draft.materialPending.cantidad == null) {
-      if (standaloneQuantity <= 0) throw guideError('La cantidad de material repuesto debe ser mayor que cero.');
-      if (Math.abs(standaloneQuantity * 1000 - Math.round(standaloneQuantity * 1000)) > 0.000001
-        || (draft.materialPending.unidad
-          && !['g', 'gr', 'gramo', 'gramos'].includes(String(draft.materialPending.unidad).toLowerCase())
-          && !Number.isInteger(standaloneQuantity))) {
-        throw guideError('La cantidad no corresponde a la unidad del material; revisa si debes responder en gramos o unidades enteras.');
-      }
-      draft.materialPending.cantidad = standaloneQuantity;
+}
+
+async function applyMaterialFollowup(db, draft, order, text) {
+  const followup = materialFollowup(text);
+  const standaloneQuantity = quantity(text)
+    ?? quantity(new RegExp(`^${NUMBER}\\s*(?:und|unidad(?:es)?|uds?|g|gramos?)\\.?$`, 'u')
+      .exec(normalize(text))?.[1]);
+  if (standaloneQuantity != null && draft.materialPending.cantidad == null) {
+    if (standaloneQuantity <= 0) throw guideError('La cantidad de material repuesto debe ser mayor que cero.');
+    if (Math.abs(standaloneQuantity * 1000 - Math.round(standaloneQuantity * 1000)) > 0.000001
+      || (draft.materialPending.unidad
+        && !['g', 'gr', 'gramo', 'gramos'].includes(String(draft.materialPending.unidad).toLowerCase())
+        && !Number.isInteger(standaloneQuantity))) {
+      throw guideError('La cantidad no corresponde a la unidad del material; revisa si debes responder en gramos o unidades enteras.');
     }
-    if (!draft.materialPending.sku && !followup.lote && !followup.motivo && standaloneQuantity == null) {
-      const available = await orderMaterials(db, order.id);
-      const product = await resolveProductReference(db, String(text || '').trim(), {
-        productIds: available.map(row => row.producto_id),
-        allowContextualPartial: true, allowScopedApproximate: true,
-      });
-      draft.materialPending.sku = product.siigo_code;
-      draft.materialPending.producto = product.nombre;
-      draft.materialPending.unidad = available.find(row => Number(row.producto_id) === Number(product.id))?.unidad
-        || product.unit_label;
-    }
-    if (followup.lote) draft.materialPending.lote = followup.lote;
-    if (followup.ubicacion) draft.materialPending.ubicacion = followup.ubicacion;
-    const pendingCause = followup.motivo || (draft.materialPending.sku
-      && draft.materialPending.cantidad != null && draft.materialPending.lote
-      && !draft.materialPending.motivo ? directMaterialCause(text) : null);
-    if (pendingCause) {
-      if (/^(?:merma|perdida|pérdida|reposicion|reposición|material)$/iu.test(pendingCause)) {
-        throw guideError('Indica la causa concreta del material repuesto, por ejemplo ruptura, derrame o defecto.');
-      }
-      draft.materialPending.motivo = pendingCause;
-    }
-    if (draft.materialPending.sku && draft.materialPending.cantidad != null
-      && draft.materialPending.lote && draft.materialPending.motivo) {
-      draft.materials.push(draft.materialPending);
-      draft.materialPending = null;
-      draft.materialsAnswered = true;
-    }
+    draft.materialPending.cantidad = standaloneQuantity;
   }
-  promoteQueuedMaterial(draft);
+  if (!draft.materialPending.sku && !followup.lote && !followup.motivo && standaloneQuantity == null) {
+    const available = await orderMaterials(db, order.id);
+    const product = await resolveProductReference(db, String(text || '').trim(), {
+      productIds: available.map(row => row.producto_id),
+      allowContextualPartial: true, allowScopedApproximate: true,
+    });
+    draft.materialPending.sku = product.siigo_code;
+    draft.materialPending.producto = product.nombre;
+    draft.materialPending.unidad = available.find(row => Number(row.producto_id) === Number(product.id))?.unidad
+      || product.unit_label;
+  }
+  if (followup.lote) draft.materialPending.lote = followup.lote;
+  if (followup.ubicacion) draft.materialPending.ubicacion = followup.ubicacion;
+  const pendingCause = followup.motivo || (draft.materialPending.sku
+    && draft.materialPending.cantidad != null && draft.materialPending.lote
+    && !draft.materialPending.motivo ? directMaterialCause(text) : null);
+  if (pendingCause) {
+    if (/^(?:merma|perdida|pérdida|reposicion|reposición|material)$/iu.test(pendingCause)) {
+      throw guideError('Indica la causa concreta del material repuesto, por ejemplo ruptura, derrame o defecto.');
+    }
+    draft.materialPending.motivo = pendingCause;
+  }
+  if (draft.materialPending.sku && draft.materialPending.cantidad != null
+    && draft.materialPending.lote && draft.materialPending.motivo) {
+    draft.materials.push(draft.materialPending);
+    draft.materialPending = null;
+    draft.materialsAnswered = true;
+  }
 }
 
 function confirmed(text) {
@@ -1471,7 +1484,134 @@ async function editCloseMaterial(db, order, draft, edit) {
   if (choosingThisLot && Object.hasOwn(edit, 'lote')) draft.materialChoice = null;
 }
 
-async function editCloseDraft({ db, userId, rawText, params, implicitContext }) {
+async function closeDraftForEdit({ db, userId, rawText, params, implicitContext }) {
+  const spokenOrderId = closeOrderReference(rawText, params);
+  const prior = await pendingCloseDraft(db, userId);
+  if (!prior?.orderId || (!spokenOrderId && !implicitContext)) {
+    throw guideError('Retoma el borrador de cierre con su OP ID antes de registrar ese cambio.');
+  }
+  if ((spokenOrderId && spokenOrderId !== prior.orderId)
+    || (params.id_orden != null && referenceKey(params.id_orden) !== prior.orderId)) {
+    throw guideError(`Tu borrador activo corresponde a OP ID ${prior.orderId}. ¿Qué orden quieres corregir?`);
+  }
+  return prior;
+}
+
+async function recoverMaterialDraft(input, prior, reason, advance = {}) {
+  // A rescued edit cannot confirm a close. The normal material guide checks
+  // optional material hints against the operator's literal message.
+  const result = await advanceCloseGuide({ ...input, params: advance, requiredDraftOrderId: prior.orderId });
+  return { ...result, materialDraftRecovery: reason };
+}
+
+function structuredMaterialData(rawText, data, evidence) {
+  assertDraftEvidence(rawText, evidence);
+  const words = value => normalize(value).replace(/[^a-z0-9-]+/gu, ' ').trim();
+  const mentions = value => words(value) && (' ' + words(evidence) + ' ').includes(' ' + words(value) + ' ');
+  const producto = draftFieldText(data.producto, 255, 'el insumo');
+  if (!mentions(producto)) throw guideError('Indica qué insumo de esta OP reportas.');
+  const cantidad = data.cantidad ?? null;
+  if (cantidad != null && (!Number.isFinite(cantidad) || cantidad <= 0 || cantidad !== Number(cantidad.toFixed(3))
+    || ![...normalize(evidence).matchAll(new RegExp('\\b' + NUMBER + '\\b', 'gu'))].some(match => quantity(match[0]) === cantidad))) {
+    throw guideError('Indica la cantidad del insumo en la unidad que muestra la OP.');
+  }
+  const cause = data.motivo == null ? null : draftFieldText(data.motivo, 255, 'el motivo');
+  if (cause && !mentions(cause)) throw guideError('Indica la causa concreta para ese insumo.');
+  const lote = data.lote == null ? null : groundedLotHint(evidence, data.lote);
+  if (data.lote != null && !lote) throw guideError('Indica el lote que viste físicamente o pide ver los lotes disponibles.');
+  const ubicacion = data.ubicacion == null ? null : groundedLocationHint(evidence, data.ubicacion);
+  if (data.ubicacion != null && !ubicacion) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
+  return { producto, cantidad, motivo: cleanMaterialCause(cause), lote, ubicacion };
+}
+
+async function structuredCloseMaterialIntent(input) {
+  const { db, userId, rawText, params } = input;
+  const advance = params.avance_materiales;
+  const reportsDamage = advance.intencion === 'REPORTAR_DANO';
+  const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
+  if (!reportsDamage && !reportsReplacement && advance.intencion !== 'BUSCAR_LOTES') throw guideError('Indica qué quieres revisar de la reposición.');
+  const mixed = params.editar_borrador === true;
+  checkDraftFields(params, mixed ? ['avance_materiales', 'id_orden', 'editar_borrador', 'evidencia'] : ['avance_materiales', 'id_orden'],
+    'Envía solo la acción de reposición. El cierre se confirma por separado.');
+  const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items'] : ['ubicacion'];
+  checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
+    'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
+  const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
+  if (evidence != null || !reportsReplacement) assertDraftEvidence(rawText, evidence);
+  let items;
+  if (reportsReplacement) {
+    if (noReplacements(rawText) || replacementsFinished(rawText)) throw guideError('¿Qué insumo repusiste? No cambié el borrador.');
+    if (!Array.isArray(advance.items) || !advance.items.length || advance.items.length > 20) throw guideError('Indica los insumos que acabas de reponer.');
+    items = advance.items.map(item => {
+      checkDraftFields(item, ['producto', 'cantidad', 'motivo', 'lote', 'ubicacion', 'evidencia'],
+        'Indica la evidencia de cada insumo repuesto.');
+      return structuredMaterialData(rawText, item, item.evidencia);
+    });
+  }
+  if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
+  const prior = await closeDraftForEdit(input);
+  await db.beginTransaction();
+  try {
+    const order = await loadOrder(db, prior.orderId, { lock: true });
+    if (order.estado !== 'EN_PROCESO') throw guideError('Solo se puede editar una OP en proceso.');
+    const current = await pendingCloseDraft(db, userId, { lock: true });
+    if (!current || current.orderId !== prior.orderId) throw guideError('El borrador de cierre cambió. Revisa la OP antes de continuar.');
+    const draft = structuredClone(current);
+    if (reportsDamage) {
+      const data = structuredMaterialData(rawText, advance, evidence);
+      await beginMaterialDamage(db, draft, order, { product: data.producto, quantity: data.cantidad, cause: data.motivo });
+      if (data.cantidad != null && !['g', 'gr', 'gramo', 'gramos'].includes(normalize(draft.materialPending.unidad)) && !Number.isInteger(data.cantidad)) {
+        throw guideError('Indica el número entero de unidades dañadas.');
+      }
+    } else if (reportsReplacement) {
+      await stageReportedMaterials(db, draft, order, items, await orderMaterials(db, order.id));
+      promoteQueuedMaterial(draft);
+      await validateDraftReplacementLots(db, draft, order);
+      draft.materialChoice = null;
+      if (draft.materialPending?.sku && draft.materialPending.cantidad != null && !draft.materialPending.lote) {
+        await startLotChoice(db, draft, order, 'pending');
+      } else if (!draft.materialPending && draft.materials.some(item => item.sku && item.cantidad != null && !item.lote)) {
+        await startLotChoice(db, draft, order, 'existing', draft.materials.findIndex(item => !item.lote));
+      }
+    } else {
+      const item = draft.materialPending;
+      if (!item?.sku || item.cantidad == null || item.lote || (item.damageReport && !item.replacementDecision)) {
+        throw guideError('Primero indica qué insumo repusiste y cuánto. Solo entonces puedo mostrar sus lotes.');
+      }
+      const location = advance.ubicacion == null ? (draft.materialChoice?.ubicacion || item.ubicacion || undefined)
+        : groundedLocationHint(evidence, advance.ubicacion);
+      if (advance.ubicacion != null && !location) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
+      await startLotChoice(db, draft, order, 'pending', null, location);
+    }
+    draft.reviewShown = reportsReplacement && completeCloseDraft(draft);
+    await saveDraft(db, userId, draft);
+    await db.commit();
+    return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
+      ...(mixed ? { materialDraftRecovery: 'material-fields' } : {}), materialIntent: advance.intencion };
+  } catch (error) {
+    await db.rollback().catch(() => {});
+    throw error;
+  }
+}
+
+async function editCloseDraft(input) {
+  const { db, userId, rawText, params } = input;
+  if (Object.hasOwn(params, 'avance_materiales') && !Object.hasOwn(params, 'avance_cierre')) {
+    checkDraftFields(params, ['editar_borrador', 'evidencia', 'id_orden', 'avance_materiales'],
+      'Envía únicamente los campos de la reposición de esta OP.');
+    checkDraftFields(params.avance_materiales, ['items', 'confirmacion_reposicion', 'lote_reposicion', 'finalizar'],
+      'Indica qué insumo repusiste o qué dato falta de la reposición.');
+    assertDraftEvidence(rawText, params.evidencia);
+    const prior = await closeDraftForEdit(input);
+    if (confirmed(rawText) || (!noReplacements(rawText) && !replacementsFinished(rawText)
+      && !MATERIAL_START.test(rawText) && !materialLossCandidate(rawText)
+      && !Array.isArray(params.avance_materiales.items)
+      && !(prior.materialPending?.damageReport && /^(?:si|no)\b/u.test(normalize(rawText))))) {
+      throw guideError('Indica la reposición con tus palabras. La confirmación del cierre se responde por separado.');
+    }
+    const { items, confirmacion_reposicion, lote_reposicion } = params.avance_materiales;
+    return recoverMaterialDraft(input, prior, 'material-fields', { avance_materiales: { items, confirmacion_reposicion, lote_reposicion } });
+  }
   checkDraftFields(params, ['editar_borrador', 'evidencia', 'id_orden', 'avance_cierre'],
     'Envía únicamente los campos del borrador de cierre.');
   assertDraftEvidence(rawText, params.evidencia);
@@ -1481,14 +1621,21 @@ async function editCloseDraft({ db, userId, rawText, params, implicitContext }) 
   const edit = params.avance_cierre;
   checkDraftFields(edit, ['conformes', 'merma_pt', 'motivo_merma_pt', 'ubicacion_pt', 'material'],
     'Indica la cantidad, merma, ubicación o partida de insumo que quieres corregir.');
-  const spokenOrderId = closeOrderReference(rawText, params);
-  const prior = await pendingCloseDraft(db, userId);
-  if (!prior?.orderId || (!spokenOrderId && !implicitContext)) {
-    throw guideError('Retoma el borrador de cierre con su OP ID antes de registrar ese cambio.');
-  }
-  if ((spokenOrderId && spokenOrderId !== prior.orderId)
-    || (params.id_orden != null && referenceKey(params.id_orden) !== prior.orderId)) {
-    throw guideError(`Tu borrador activo corresponde a OP ID ${prior.orderId}. ¿Qué orden quieres corregir?`);
+  const prior = await closeDraftForEdit(input);
+  const damage = (Object.hasOwn(edit, 'merma_pt') || Object.hasOwn(edit, 'motivo_merma_pt')) && materialLossCandidate(rawText);
+  if (damage && !explicitFinishedWaste(rawText)
+    && !/\b(?:producto[s]? terminado[s]?|unidades? terminadas?)\b/u.test(normalize(rawText))) {
+    const materials = await orderMaterials(db, prior.orderId);
+    const product = await resolveProductReference(db, damage.product,
+      { productIds: materials.map(row => row.producto_id), allowContextualPartial: true, allowScopedApproximate: true })
+      .catch(error => {
+        if (error.code === 'PRODUCT_REFERENCE_NOT_FOUND') return null;
+        if (error.code === 'PRODUCT_REFERENCE_AMBIGUOUS') throw guideError('¿Qué insumo se dañó? Dime su nombre tal como aparece en esta OP.');
+        throw error;
+      });
+    if (product && materials.some(row => Number(row.producto_id) === Number(product.id))) {
+      return recoverMaterialDraft(input, prior, 'material-not-finished-product');
+    }
   }
   await db.beginTransaction();
   try {
@@ -1542,11 +1689,17 @@ async function editCloseDraft({ db, userId, rawText, params, implicitContext }) 
   }
 }
 
-async function advanceCloseGuide({ db, userId, from, rawText, params = {}, implicitContext = false }) {
+async function advanceCloseGuide({ db, userId, from, rawText, params = {}, implicitContext = false, requiredDraftOrderId = null }) {
   rawText = closeUtterance(rawText);
-  if (params.editar_borrador === true) return editCloseDraft({ db, userId, rawText, params, implicitContext });
+  if (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion')) {
+    return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext });
+  }
+  if (params.editar_borrador === true) return editCloseDraft({ db, userId, from, rawText, params, implicitContext });
   const prior = await pendingCloseDraft(db, userId);
-  const confirmationSnapshot = prior?.reviewShown && confirmed(rawText) ? structuredClone(prior) : null;
+  if (requiredDraftOrderId !== null && prior?.orderId !== requiredDraftOrderId) {
+    throw guideError('El borrador activo cambió. Revisa el cierre antes de registrar la reposición.');
+  }
+  const confirmationSnapshot = requiredDraftOrderId === null && prior?.reviewShown && confirmed(rawText) ? structuredClone(prior) : null;
   let spokenOrderId;
   try {
     spokenOrderId = closeOrderReference(rawText, params);

@@ -16,6 +16,7 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   const aliasTerms = [];
   return {
     writes, queries, aliasTerms,
+    async beginTransaction() {}, async commit() {}, async rollback() {},
     setFreeStock(value) { freeStock = value; },
     async execute(sql, params) {
       queries.push(sql);
@@ -87,6 +88,77 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
     },
   };
 }
+
+test('el LLM distingue daño de insumo y consulta por ubicación sin depender del verbo ni elegir un lote', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
+    orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',
+    materials: [], materialsAnswered: true, reviewShown: true,
+  }, replacementOptions: [
+    { lote: 'LOTE-A8', ubicacion: 'A8', disponible: 9, vence: '2028-01-01' },
+    { lote: 'LOTE-A18', ubicacion: 'A18', disponible: 20, vence: '2028-01-01' },
+  ] });
+  const base = { db, userId: 7, implicitContext: true };
+  const damage = 'Las del tarro se astillaron: fueron dos tapas';
+  const reported = await advanceCloseGuide({ ...base, rawText: damage, params: { avance_materiales: {
+    intencion: 'REPORTAR_DANO', producto: 'tapas', cantidad: 2, motivo: 'se astillaron', evidencia: damage,
+  } } });
+  assert.equal(reported.draft.waste, 0);
+  assert.match(reported.message, /¿Repusiste 2 und de TAPA/u);
+  await advanceCloseGuide({ ...base, rawText: 'Sí, las repuse' });
+  const query = 'No guardé la referencia, pero las tomé de A8';
+  const ask = ubicacion => advanceCloseGuide({ ...base, rawText: query, params: { avance_materiales: {
+    intencion: 'BUSCAR_LOTES', evidencia: query, ubicacion,
+  } } });
+  await assert.rejects(ask('A18'), /ubicación real/u);
+  const filtered = await ask('A8');
+  assert.match(filtered.message, /LOTE-A8/u);
+  assert.doesNotMatch(filtered.message, /LOTE-A18|confirmo cierre/u);
+  assert.equal(filtered.draft.materialPending.lote, null);
+  assert.equal(filtered.draft.materials.length, 0);
+  assert.equal(filtered.draft.reviewShown, false);
+  assert.equal((await advanceCloseGuide({ ...base, rawText: 'Confirmo cierre OP ID 103' })).params, undefined);
+});
+
+test('una reposición nueva con ubicación pero sin recordar el lote muestra opciones sin elegir', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
+    orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',
+    materials: [], materialsAnswered: true, reviewShown: true,
+  } });
+  const base = { db, userId: 7, implicitContext: true };
+  const phrase = 'Repuse dos tapas de A8 porque se partieron, pero no sé el lote';
+  const result = await advanceCloseGuide({ ...base, rawText: phrase, params: { avance_materiales: {
+    items: [{ producto: 'tapas', cantidad: 2, motivo: 'se partieron', ubicacion: 'A8' }],
+  } } });
+  assert.equal(result.draft.materialPending.ubicacion, 'A8');
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.materialPending.cantidad, 2);
+  assert.equal(result.draft.materialPending.motivo, 'se partieron');
+  assert.equal(result.draft.reviewShown, false);
+  assert.match(result.message, /No elijas uno sin verificarlo/u);
+});
+
+test('una reposición interpretada por el LLM admite una frase indirecta y no inventa su lote', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
+    orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',
+    materials: [], materialsAnswered: true, reviewShown: true,
+  } });
+  const base = { db, userId: 7, implicitContext: true };
+  const phrase = 'Por la fisura hubo que usar dos tapas nuevas, de la caja de A8';
+  const send = item => advanceCloseGuide({ ...base, rawText: phrase, params: { avance_materiales: {
+    intencion: 'REGISTRAR_REPOSICION', items: [{ producto: 'tapas', cantidad: 2,
+      evidencia: phrase, motivo: 'fisura', ubicacion: 'A8', ...item }],
+  } } });
+  await assert.rejects(send({ lote: 'ACC-260910-TPBI' }), /lote que viste físicamente/u);
+  const result = await send({});
+  assert.equal(result.materialIntent, 'REGISTRAR_REPOSICION');
+  assert.equal(result.draft.waste, 0);
+  assert.equal(result.draft.location, 'C1');
+  assert.equal(result.draft.materialPending.cantidad, 2);
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.materialChoice.ubicacion, 'A8');
+  assert.equal(result.draft.reviewShown, false);
+  assert.match(result.message, /Elige el lote que verificaste físicamente/u);
+});
 
 test('cierre guiado conserva datos entre audios y solo entrega parámetros tras revisar y confirmar', async () => {
   const db = fakeDb();

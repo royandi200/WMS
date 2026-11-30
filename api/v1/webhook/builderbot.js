@@ -1827,9 +1827,12 @@ module.exports = async (req, res) => {
       }
     }
 
-    if (Object.hasOwn(params, 'editar_borrador')) {
+    const editingDraft = Object.hasOwn(params, 'editar_borrador');
+    const materialCloseIntent = action === 'CERRAR_ORDEN_PRODUCCION'
+      && params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion');
+    if (editingDraft || materialCloseIntent) {
       const receptionEdit = action === 'AVANZAR_RECEPCION_GUIADA_OC';
-      if (params.editar_borrador !== true || (!receptionEdit && action !== 'CERRAR_ORDEN_PRODUCCION')) {
+      if (editingDraft && (params.editar_borrador !== true || (!receptionEdit && action !== 'CERRAR_ORDEN_PRODUCCION'))) {
         throw draftInputError('Elige el borrador de recepción o de cierre que quieres corregir.');
       }
       if (!hasCapability(userRoles, capabilityForAction(action))) {
@@ -1837,7 +1840,9 @@ module.exports = async (req, res) => {
         await saveLog(db, { from, action, priority, payload: rawBody, response: { error: 'RBAC_DENIED' }, status: 'REJECTED' });
         return await finalizeHandledResponse({ ok: false, message: msg, mensaje: msg, error: 'RBAC_DENIED' });
       }
-      const userText = currentText(rawBody, info);
+      const userText = materialCloseIntent
+        ? (currentUserText(rawBody, {}, { allowParams: false }) || contractUserText)
+        : currentText(rawBody, info);
       if (Object.hasOwn(params, 'aclarar')) {
         checkDraftFields(params, ['editar_borrador', 'evidencia', 'aclarar'],
           'Resuelve la duda antes de editar el borrador.');
@@ -1853,7 +1858,11 @@ module.exports = async (req, res) => {
         : await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
           implicitContext: await lastProcessedWorkflowAction(db, from) === action });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
-      const context = receptionEdit ? { reception: guidedReceptionContext(result) } : { inventory_changed: false };
+      const context = receptionEdit ? { reception: guidedReceptionContext(result) } : {
+        inventory_changed: false,
+        ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
+        ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
+      };
       const body = { ok: true, message: result.message, mensaje: result.message, context };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);

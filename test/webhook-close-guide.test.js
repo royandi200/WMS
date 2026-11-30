@@ -219,6 +219,34 @@ test('confirmar una versión anterior del cierre se rechaza antes de mover inven
   }
 });
 
+test('la no reposición general se lee del mensaje literal con parámetros vacíos', async () => {
+  const original = JSON.stringify({ orderId: 101, conforming: 2, waste: 0,
+    wasteClassified: true, location: 'C2', materials: [], materialsAnswered: false,
+    materialPending: null, reviewShown: false });
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    for (const phrase of ['No repuse material', 'No repuse ningún insumo', 'No repusimos nada']) {
+      closeDraft = original;
+      const result = await invoke(action, phrase, {}, phrase, true);
+      assert.equal(result.body.ok, true);
+      assert.match(result.body.mensaje, /Resumen para confirmar/u);
+      assert.match(result.body.mensaje, /Insumos repuestos[\s\S]*Ninguno/u);
+      const draft = JSON.parse(closeDraft);
+      assert.equal(draft.orderId, 101);
+      assert.equal(draft.materialsAnswered, true);
+      assert.equal(draft.reviewShown, true);
+      assert.equal(draft.location, 'C2');
+      assert.deepEqual(draft.materials, []);
+    }
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('una ubicación negada mal clasificada como confirmación de alistamiento no inicia la OP', async () => {
   writes.length = 0;
   closeDraft = null;
@@ -685,6 +713,71 @@ test('mensaje escrito «se dañaron 2 tapas por ruptura» continúa el cierre de
   assert.equal(draft.materialPending.cantidad, 2);
   assert.equal(draft.materialPending.motivo, 'ruptura');
   assert.ok(!writes.some(entry => /INSERT INTO mermas|INSERT INTO lots|INSERT INTO stock|UPDATE ordenes_produccion/u.test(entry.sql)));
+});
+
+test('los dos contratos defectuosos de BuilderBot se recuperan sin aceptar una merma de PT ni ejecutar cierre', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const initial = JSON.stringify({ orderId: 101, conforming: 3, waste: 0, wasteClassified: true,
+    location: 'C2', materials: [], materialsAnswered: true, materialPending: null, reviewShown: true });
+  lastWorkflowAction = action;
+  closeDraft = initial;
+  writes.length = 0;
+  try {
+    const damaged = 'Se dañaron dos tapas por ruptura al envasar';
+    const result = await invoke(action, damaged, { editar_borrador: true, evidencia: damaged,
+      avance_cierre: { merma_pt: 2, motivo_merma_pt: 'ruptura al envasar' } }, damaged, true);
+    assert.equal(result.body.context.close_material_recovery, 'material-not-finished-product');
+    assert.match(result.body.mensaje, /¿Repusiste 2 und de TAPA/u);
+    assert.equal(JSON.parse(closeDraft).waste, 0);
+    assert.equal(JSON.parse(closeDraft).reviewShown, false);
+
+    closeDraft = initial;
+    const replaced = 'Repuse dos tapas del lote Q1123-TPBI, de A8, porque se partieron al envasar';
+    const message = await invoke(action, replaced, { editar_borrador: true, evidencia: replaced,
+      avance_materiales: { items: [{ producto: 'tapas', cantidad: 2, lote: 'Q1123-TPBI', ubicacion: 'A8', motivo: 'se partieron al envasar' }] } }, replaced, true);
+    assert.equal(message.body.context.close_material_recovery, 'material-fields');
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.waste, 0);
+    assert.equal(draft.materials[0].lote, 'Q1123-TPBI');
+    assert.equal(draft.materials[0].cantidad, 2);
+    assert.equal(draft.materials[0].ubicacion, 'A8');
+    assert.equal(draft.materials.length, 1);
+    const rejected = await invoke(action, 'Confirmo cierre OP ID 101', { editar_borrador: true,
+      evidencia: 'Confirmo cierre OP ID 101', avance_materiales: { finalizar: true } });
+    assert.equal(rejected.body.ok, false);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
+test('el JSON de intención del LLM llega al borrador sin depender de frases y valida el mensaje original', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const initial = JSON.stringify({ orderId: 101, conforming: 3, waste: 0, wasteClassified: true,
+    location: 'C2', materials: [], materialsAnswered: true, materialPending: null, reviewShown: true });
+  lastWorkflowAction = action;
+  closeDraft = initial;
+  writes.length = 0;
+  const phrase = 'Fue necesario usar dos tapas nuevas de A8, por la fisura';
+  const params = { avance_materiales: { intencion: 'REGISTRAR_REPOSICION', items: [
+    { producto: 'tapas', cantidad: 2, ubicacion: 'A8', motivo: 'fisura', evidencia: phrase },
+  ] } };
+  try {
+    assert.equal((await invoke(action, phrase, params, 'No repuse material', true)).body.ok, false);
+    assert.equal(closeDraft, initial);
+    const result = await invoke(action, phrase, params, phrase, true);
+    assert.equal(result.body.context.close_material_intent, 'REGISTRAR_REPOSICION');
+    assert.equal(result.body.context.inventory_changed, false);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(draft.materialPending.ubicacion, 'A8');
+    assert.equal(draft.reviewShown, false);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
 });
 
 test('si la IA clasifica el daño como REPORTE_MERMA, permanece en el cierre abierto', async () => {
