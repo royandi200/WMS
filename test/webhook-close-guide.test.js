@@ -337,6 +337,28 @@ test('log 23596: corregir una reposición sin partida cambia la cantidad y conse
     assert.deepEqual(writes.find(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql))?.params.slice(1), [1, 1, 'A18', 'A18']);
     assert.equal(inventoryWritten(), false);
 
+    // Log 23600: the two clauses are one transactional report, without a numbered line.
+    const corrected = closeDraft;
+    const finished = 'Corrijo el motivo de los no conformes: fue empaque deformado';
+    const material = 'en la reposición cambié dos tapas, no una';
+    const combined = `${finished}. Y ${material}. El lote sigue pendiente.`;
+    const report = { terminado: { motivo_merma_pt: 'empaque deformado', evidencia: finished },
+      reposicion: { ...advance, producto: 'tapas', cantidad: 2, evidencia: material } };
+    writes.length = 0;
+    const mixed = await invoke(action, combined, { reporte_cierre: report }, combined, true);
+    assert.equal(mixed.body.ok, true, mixed.body.message);
+    assert.equal(mixed.body.context.close_report, true);
+    assert.equal(mixed.body.context.close_material_intent, advance.intencion);
+    assert.match(mixed.body.mensaje, /Reposición: 2 und[\s\S]*132467CA/u);
+    assert.deepEqual(JSON.parse(closeDraft), { ...previous, reason: 'empaque deformado' });
+    assert.equal(inventoryWritten(), false);
+
+    closeDraft = corrected;
+    const wrong = await invoke(action, combined, { reporte_cierre: { ...report,
+      reposicion: { ...report.reposicion, cantidad: 1 } } });
+    assert.equal(wrong.body.ok, false);
+    assert.equal(closeDraft, corrected);
+
     const uncertain = 'No sé si repuse una o dos tapas';
     for (const [text, bad] of [
       [phrase, { avance_materiales: { ...advance, cantidad: 2 } }],
@@ -360,6 +382,32 @@ test('log 23596: corregir una reposición sin partida cambia la cantidad y conse
   } finally {
     lastWorkflowAction = null;
     closeLotOptions = null;
+    closeDraft = null;
+  }
+});
+
+test('una corrección conjunta de una partida numerada conserva su lote y su contrato de edición', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const line = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und',
+    cantidad: 1, motivo: 'ruptura', lote: 'ACC-260910-TPBI', ubicacion: 'A8' };
+  const previous = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true, reason: 'sellado defectuoso',
+    location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true, materialPending: null };
+  const phrase = 'El motivo de los no conformes fue empaque deformado y la partida 1 de reposición fueron dos unidades.';
+  lastWorkflowAction = action;
+  closeDraft = JSON.stringify(previous);
+  try {
+    writes.length = 0;
+    const res = await invoke(action, phrase, { editar_borrador: true, evidencia: phrase,
+      avance_cierre: { motivo_merma_pt: 'empaque deformado', material: { partida: 1, cantidad: 2 } } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_report, undefined);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.reason, 'empaque deformado');
+    assert.equal(draft.materialPending, null);
+    assert.deepEqual(draft.materials, [{ ...line, cantidad: 2, validatedLotKey: '00001-TPBI|2|ACC-260910-TPBI|A8' }]);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
     closeDraft = null;
   }
 });

@@ -33,7 +33,8 @@ test('WMS classifier prompt preserves the active close and separates edits from 
   assert.match(close, /confirmación final se responde por separado/u);
   assert.match(close, /Los ejemplos son orientativos, no frases obligatorias/u);
   assert.match(close, /aunque hable primero de los insumos[^\n]+`reporte_cierre`/u);
-  assert.match(close, /Si corrige ambos[^\n]+el campo de terminado y `material`/u);
+  assert.match(close, /Si corrige el terminado y una partida ya registrada[^\n]+el campo de terminado y `material`/u);
+  assert.match(close, /Si el insumo está pendiente de lote[^\n]+`reporte_cierre`[^\n]+`CORREGIR_REPOSICION_PENDIENTE`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Conteo no decidido en un cierre[^\n]*"aclarar":"conteo_conformes"[^\n]*No uses `MODO_CHARLA`/u);
 });
 
@@ -55,5 +56,6 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Nunca pongas `BUSCAR_LOTES` en `@ction`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /CORREGIR_REPOSICION_PENDIENTE[^\n]*No uses `partida`/u);
   assert.match(contract, /"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapa","cantidad":1/u);
+  assert.match(contract, /"reporte_cierre":\{"terminado":\{"motivo_merma_pt":"empaque deformado"[^\n]+"reposicion":\{"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapas","cantidad":2/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });
