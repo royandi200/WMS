@@ -122,11 +122,11 @@ process.env.BUILDERBOT_WEBHOOK_SECRET = 'qa-webhook-secret';
 process.env.DISABLE_OUTBOUND_NOTIFICATIONS = 'true';
 const handler = require('../api/v1/webhook/builderbot');
 
-async function invoke(action, text, params = {}, transportText = text, serializeInfo = false, voiceText) {
+async function invoke(action, text, params = {}, transportText = text, serializeInfo = false, voiceText, overrides = {}) {
   const info = { '@ction': action, body: text, params };
-  const req = { method: 'POST', headers: { 'x-builderbot-secret': 'qa-webhook-secret' },
+  const req = { method: 'POST', headers: { 'x-builderbot-secret': 'qa-webhook-secret', ...overrides.headers },
     body: { from: user.telefono, body: transportText, voice_text: voiceText,
-      info: serializeInfo ? JSON.stringify(info) : info } };
+      info: serializeInfo ? JSON.stringify(info) : info, ...overrides.body } };
   const res = { statusCode: 200, body: null, setHeader() {},
     status(code) { this.statusCode = code; return this; },
     json(body) { this.body = body; return this; }, end() { return this; } };
@@ -938,6 +938,84 @@ test('audio mixto muestra el lote del insumo pendiente, aun con el formato doble
     const missing = await invoke(action, explicit, { ...legacy(explicit), id_orden: 103 }, explicit, true, explicit);
     assert.equal(missing.body.ok, false);
     assert.equal(closeDraft, null);
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
+    closeDraft = null;
+  }
+});
+
+test('log 23578: una llave sobrante no mezcla ubicaciones y el JSON dudoso no cambia el borrador', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const pt = 'del producto terminado quedaron 8 buenas en C1 y ninguna salió dañada';
+  const material = 'las dos tapas que ya te reporté las saqué de A18 pero no anoté el lote ¿cuáles puedo revisar ahí?';
+  const phrase = `${pt} ${material}`;
+  const params = { reporte_cierre: {
+    terminado: { conformes: 8, ubicacion_pt: 'C1', merma_pt: 0, evidencia: pt },
+    reposicion: { intencion: 'BUSCAR_LOTES', ubicacion: 'A18', evidencia: material },
+  } };
+  const pack = (data, text = phrase) => JSON.stringify({ kw: 'g0m@s', '@ction': action, priority: 'alta',
+    body: text, text, query: text, params: data });
+  const envelope = pack(params);
+  const initial = JSON.stringify({ orderId: 103, conforming: 8, waste: 0, location: 'C1',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: true,
+    } });
+  const send = (info, text = phrase, kw = 'g0m@s') => invoke('MODO_CHARLA', text, {}, ` ${text}`, false, text, {
+    headers: { 'x-builderbot-secret': undefined }, body: { info, kw },
+  });
+  lastWorkflowAction = action;
+  closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' }];
+  const changedInventory = () => writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql));
+  try {
+    closeDraft = initial;
+    writes.length = 0;
+    const res = await send(`${envelope}}`);
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_json_recovery, 'trailing-brace');
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.match(res.body.mensaje, /132467CA/u);
+    assert.doesNotMatch(res.body.mensaje, /confirmo cierre/u);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.location, 'C1');
+    assert.equal(draft.materialChoice.ubicacion, 'A18');
+    assert.equal(draft.materialPending.ubicacion, null);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(changedInventory(), false);
+
+    const overlapping = structuredClone(params);
+    overlapping.reporte_cierre.reposicion.evidencia = phrase;
+    overlapping.reporte_cierre.reposicion.ubicacion = 'C1';
+    for (const [malformed, text] of [
+      [`${envelope}}}`, phrase],
+      [envelope.slice(0, -2), phrase],
+      [`${envelope.replace('"ubicacion":"A18"', '"ubicacion":"C1","ubicacion":"A18"')}}`, phrase],
+      [`${pack(params, 'mensaje distinto')}}`, phrase],
+      [`${pack(overlapping)}}`, phrase],
+      [`${pack({}, 'Confirmo cierre OP ID 103')}}`, 'Confirmo cierre OP ID 103'],
+    ]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const res = await send(malformed, text);
+      assert.equal(res.body.error, 'INVALID_CLOSE_ENVELOPE');
+      assert.match(res.body.mensaje, /No cambié el borrador/u);
+      assert.equal(closeDraft, initial);
+      assert.ok(!writes.some(entry => /INSERT INTO produccion_cierre_borradores/u.test(entry.sql)));
+      assert.equal(changedInventory(), false);
+    }
+
+    const inconsistent = structuredClone(params);
+    inconsistent.reporte_cierre.reposicion.ubicacion = 'C1';
+    closeDraft = initial;
+    const wrongLocation = await send(`${pack(inconsistent)}}`);
+    assert.equal(wrongLocation.body.ok, false);
+    assert.match(wrongLocation.body.mensaje, /ubicación real/u);
+    assert.equal(closeDraft, initial);
+
+    const unauthorized = await send(`${envelope}}`, phrase, 'invalid');
+    assert.match(unauthorized.body.mensaje, /Webhook no autorizado/u);
+    assert.equal(closeDraft, initial);
   } finally {
     lastWorkflowAction = null;
     closeLotOptions = null;

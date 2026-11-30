@@ -178,6 +178,7 @@ const { advanceGuidedReception, hasPendingSkuReview, hasSelectedGuidedSku,
 
 // BB Cloud API token y Bot ID
 const { recoverReceptionPreview } = require('../../_lib/reception-json-envelope');
+const { declaresCloseReport, recoverCloseLotLookup } = require('../../_lib/production-close-json-envelope');
 const { receptionPartidas } = require('../../_lib/reception-partidas');
 const {
   preparationIntentFromText,
@@ -224,7 +225,7 @@ function builderbotResponse(res, status, body) {
   });
 }
 
-function parseBuilderBotInfo(rawBody) {
+function parseBuilderBotInfo(rawBody, envelope) {
   const candidates = [
     rawBody.info,
     rawBody.aiResponse,
@@ -239,6 +240,11 @@ function parseBuilderBotInfo(rawBody) {
         const parsed = JSON.parse(candidate);
         if (parsed && typeof parsed === 'object') return parsed;
       } catch {
+        if (envelope && declaresCloseReport(candidate)) {
+          const recovered = recoverCloseLotLookup(candidate, rawBody);
+          envelope.closeJson = recovered ? 'trailing-brace' : 'rejected';
+          return recovered || {};
+        }
         return recoverReceptionPreview(candidate, rawBody) || {};
       }
     }
@@ -1594,11 +1600,12 @@ module.exports = async (req, res) => {
   }
 
   const rawBody = req.body || {};
-  let info = parseBuilderBotInfo(rawBody);
+  const envelope = {};
+  let info = parseBuilderBotInfo(rawBody, envelope);
   if (!info || typeof info !== 'object') info = {};
 
   try {
-    requireBuilderBotAccess(req, info, rawBody);
+    requireBuilderBotAccess(req, envelope.closeJson ? {} : info, rawBody);
   } catch (err) {
     const msg = err.status === 500
       ? 'Auth no configurada'
@@ -1612,7 +1619,8 @@ module.exports = async (req, res) => {
   }
 
   const from     = rawBody.from || info.from || rawBody.number || info.number;
-  let action     = info['@ction'] || info.action || rawBody['@ction'] || rawBody.action || 'UNKNOWN';
+  let action     = envelope.closeJson === 'rejected' ? 'CERRAR_ORDEN_PRODUCCION'
+    : info['@ction'] || info.action || rawBody['@ction'] || rawBody.action || 'UNKNOWN';
   let params     = info.params || {};
   const hasStructuredPickIntent = Object.hasOwn(params, 'intencion_alistamiento');
   const priority = info.priority || 'baja';
@@ -1714,6 +1722,34 @@ module.exports = async (req, res) => {
     }
 
     const userRoles = user.roles || [user.rol_nombre].filter(Boolean);
+    if (envelope.closeJson === 'rejected') {
+      const msg = 'No pude leer el reporte de cierre con seguridad. No cambié el borrador. Envía de nuevo el resultado o consulta los lotes en un mensaje aparte.';
+      const body = { ok: false, message: msg, mensaje: msg, error: 'INVALID_CLOSE_ENVELOPE',
+        context: { inventory_changed: false } };
+      await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+      return await finalizeHandledResponse(body);
+    }
+
+    const handleCloseDraft = async userText => {
+      const result = await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
+        implicitContext: await lastProcessedWorkflowAction(db, from) === action });
+      if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
+      const context = { inventory_changed: false,
+        ...(result.closeReport ? { close_report: true } : {}),
+        ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
+        ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
+        ...(envelope.closeJson ? { close_json_recovery: envelope.closeJson } : {}),
+      };
+      const body = { ok: true, message: result.message, mensaje: result.message, context };
+      await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
+      return await finalizeHandledResponse(body);
+    };
+
+    if (envelope.closeJson === 'trailing-brace') {
+      if (!hasCapability(userRoles, capabilityForAction(action))) throw draftInputError('No tienes permiso para editar este borrador.');
+      return await handleCloseDraft(currentUserText(rawBody, {}, { allowParams: false }));
+    }
+
     const canPick = hasCapability(userRoles, CAPABILITIES.PRODUCTION_PICK);
     const nativeText = currentText(rawBody, {}).trim();
     const splitText = currentUserText(rawBody, {}, { allowParams: false }).trim();
@@ -1854,18 +1890,11 @@ module.exports = async (req, res) => {
         await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
         return await finalizeHandledResponse(body);
       }
-      const result = receptionEdit
-        ? await advanceGuidedReception({ db, params, rawText: userText, user, from })
-        : await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
-          implicitContext: await lastProcessedWorkflowAction(db, from) === action });
+      if (!receptionEdit) return await handleCloseDraft(userText);
+      const result = await advanceGuidedReception({ db, params, rawText: userText, user, from });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
-      const context = receptionEdit ? { reception: guidedReceptionContext(result) } : {
-        inventory_changed: false,
-        ...(result.closeReport ? { close_report: true } : {}),
-        ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
-        ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
-      };
-      const body = { ok: true, message: result.message, mensaje: result.message, context };
+      const body = { ok: true, message: result.message, mensaje: result.message,
+        context: { reception: guidedReceptionContext(result) } };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);
     }
