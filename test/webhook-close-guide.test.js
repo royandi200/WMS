@@ -564,6 +564,79 @@ test('logs 23608 y 23610: descartar A8 invalida sus opciones aunque BBC envíe B
   }
 });
 
+test('log 23614: una cantidad de tapas dudosa no queda disponible para elegir lote o cerrar', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'Me equivoqué con la cantidad de tapas que repuse. Todavía no sé cuántas fueron; voy a contarlas y te aviso.';
+  const hold = { intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: 'tapas', evidencia: phrase };
+  const pending = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+    motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: true, discardedOrigin: 'A8' };
+  const previous = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true, reason: 'empaque deformado', location: 'C2',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: pending, materialChoice: null };
+  const initial = JSON.stringify(previous);
+  const stockRead = () => writes.some(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql));
+  const inventoryWritten = () => writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql));
+  lastWorkflowAction = action;
+  try {
+    for (const [selectedAction, params, source] of [
+      [action, { avance_materiales: hold }, undefined],
+      [action, { editar_borrador: true, evidencia: phrase, aclarar: 'conteo_conformes' }, 'conteo_conformes'],
+      ['MODO_CHARLA', { texto: '¿Cuántas quedaron conformes?' }, 'MODO_CHARLA'],
+    ]) {
+      writes.length = 0;
+      closeDraft = initial;
+      const res = await invoke(selectedAction, phrase, params, phrase, true, phrase);
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_material_intent, hold.intencion);
+      assert.equal(res.body.context.close_action_recovery, source);
+      assert.match(res.body.mensaje, /¿Cuántas und de TAPA[^?]+repusiste\?/u);
+      assert.doesNotMatch(res.body.mensaje, /producto terminado|elige lote|confirmo cierre/u);
+      assert.deepEqual(JSON.parse(closeDraft), { ...previous, lotValidationMessage: null,
+        materialPending: { ...pending, cantidad: null, quantityNeedsVerification: true } });
+      assert.equal(stockRead(), false);
+      assert.equal(inventoryWritten(), false);
+    }
+
+    const held = closeDraft;
+    for (const [text, params] of [
+      ['opción 1', {}],
+      ['Confirmo cierre OP ID 103', {}],
+      ['Ya vi que las tapas fueron de A18', { avance_materiales: { intencion: 'BUSCAR_LOTES', ubicacion: 'A18',
+        evidencia: 'Ya vi que las tapas fueron de A18' } }],
+      ['Verifiqué que las tapas salieron del lote ACC-260910-TPBI', { avance_materiales: { intencion: 'DECIDIR_REPOSICION',
+        confirmacion_reposicion: true, lote_reposicion: 'ACC-260910-TPBI', evidencia: 'Verifiqué que las tapas salieron del lote ACC-260910-TPBI' } }],
+    ]) {
+      writes.length = 0;
+      const blocked = await invoke(action, text, params);
+      assert.doesNotMatch(blocked.body.mensaje, /elige lote|Resumen para confirmar/u);
+      assert.equal(closeDraft, held);
+      assert.equal(stockRead(), false);
+      assert.equal(inventoryWritten(), false);
+    }
+
+    const counted = 'Ya comprobé: repuse tres tapas';
+    const resumed = await invoke(action, counted, { avance_materiales: {
+      intencion: 'CORREGIR_REPOSICION_PENDIENTE', producto: 'tapas', cantidad: 3, evidencia: counted,
+    } });
+    assert.equal(resumed.body.ok, true, resumed.body.message);
+    assert.match(resumed.body.mensaje, /verifica el origen/u);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.materialPending.cantidad, 3);
+    assert.equal(draft.materialPending.quantityNeedsVerification, undefined);
+    assert.equal(draft.materialPending.discardedOrigin, 'A8');
+    assert.equal(draft.materialChoice, null);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(inventoryWritten(), false);
+
+    const known = 'Repuse dos tapas, esa es la cantidad. No sé el lote.';
+    closeDraft = initial;
+    await invoke(action, known, { editar_borrador: true, evidencia: known, aclarar: 'conteo_conformes' });
+    assert.equal(closeDraft, initial);
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('confirmar una versión anterior del cierre se rechaza antes de mover inventario', async () => {
   const { closeProductionOrder } = require('../api/_lib/production-close');
   const firstReview = { orderId: 101, conforming: 2, waste: 0, location: 'C2',

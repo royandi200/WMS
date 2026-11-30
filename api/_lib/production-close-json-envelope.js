@@ -29,7 +29,8 @@ function recoverCloseDraftReport(candidate, rawBody) {
   const report = params?.reporte_cierre;
   const material = report?.reposicion ?? params?.avance_materiales;
   // A repaired standalone lookup may only invalidate an explicitly denied active origin.
-  const permitsNoFinished = ['DESCARTAR_ORIGEN_REPOSICION', 'BUSCAR_LOTES'].includes(material?.intencion);
+  const permitsNoFinished = ['DESCARTAR_ORIGEN_REPOSICION', 'CANTIDAD_REPOSICION_POR_VERIFICAR', 'BUSCAR_LOTES']
+    .includes(material?.intencion);
   if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !params
     || (!permitsNoFinished && (!report?.terminado || !RECOVERABLE_REPLACEMENT_INTENTS.has(material?.intencion)))
     || Object.keys(info).some(key => !['kw', '@ction', 'priority', 'body', 'text', 'query', 'params'].includes(key))

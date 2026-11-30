@@ -177,6 +177,21 @@ function isUncertainConformingCount(text) {
   return alternatives.test(raw) || doubt.test(raw) || estimate.test(raw);
 }
 
+function hasUncertainReplacementQuantity(text) {
+  const raw = normalize(text);
+  return /\b(?:repuse|repusimos|repuest[oa]s?|reposicion)\b/u.test(raw)
+    && /\b(?:no se|no recuerdo|no tengo clar[oa]|no (?:estoy|estamos) segur[oa]s?|tengo dudas?)\s+(?:(?:de|sobre|del)\s+)?(?:cuant[oa]s?|(?:la\s+)?cantidad|(?:el\s+)?conteo)\b/u.test(raw);
+}
+
+function unresolvedReplacementCountSubject(text, pending) {
+  if (!pending?.sku || pending.lote) return null;
+  const noun = normalize(pending.producto).split(' ')[0];
+  return String(text).match(/[\p{L}\p{N}_-]+/gu)?.find(token => {
+    const normalized = normalize(token);
+    return normalized === normalize(pending.sku) || (noun && [noun, `${noun}s`, `${noun}es`].includes(normalized));
+  }) ?? null;
+}
+
 function noReplacements(text) {
   return /\b(?:no\s+(?:repuse|repusimos|reponi|repusemos)|sin\s+(?:reposicion|material(?:es)?\s+adicional(?:es)?)|ningun(?:a|o)?\s+material\s+repuesto)\b/u.test(normalize(text));
 }
@@ -1199,7 +1214,7 @@ function isCloseFollowup(text, draft) {
   const raw = normalize(closeUtterance(text));
   // Si la primera selección ya se guardó pero la respuesta no llegó al chat,
   // repetir «opción N» debe mostrar el resumen, nunca caer en modo charla.
-  if ((draft.materialChoice || draft.reviewShown || draft.materialPending?.discardedOrigin)
+  if ((draft.materialChoice || draft.reviewShown || draft.materialPending?.discardedOrigin || draft.materialPending?.quantityNeedsVerification)
     && lotOptionNumber(raw) != null) return true;
   if (draft.materialChoice && /^(?:mas opciones|siguientes opciones|siguiente pagina|opciones anteriores|pagina anterior)$/u.test(raw)) return true;
   if (declarativeMaterialCorrection(raw)) return true;
@@ -1310,7 +1325,12 @@ function originVerificationMessage(orderId, item) {
   return `🏭 *OP ID ${orderId} — verifica el origen de ${item.producto}*\n\nDescarté *${item.discardedOrigin}* y dejé sin efecto la lista anterior. Verifica de dónde sacaste el insumo o dime el lote que comprobaste físicamente. La reposición sigue pendiente y no se modificó inventario.`;
 }
 
+function quantityVerificationMessage(orderId, item) {
+  return `🏭 *OP ID ${orderId} — cantidad de reposición por verificar*\n\n¿Cuántas ${item.unidad || 'und'} de ${item.producto} repusiste? Dime la cantidad cuando la hayas comprobado. No usaré la cantidad anterior para sugerir lotes o cerrar la OP.`;
+}
+
 function guideSummary(order, draft, locationHint) {
+  if (draft.materialPending?.quantityNeedsVerification) return quantityVerificationMessage(order.id, draft.materialPending);
   if (draft.materialPending?.discardedOrigin) return originVerificationMessage(order.id, draft.materialPending);
   // Igual que en alistamiento, una elección activa muestra solo sus opciones.
   // El resumen completo se presenta después de elegir el lote y antes de cerrar.
@@ -1637,7 +1657,8 @@ async function decideDamagedMaterialReplacement(db, draft, order, advance, evide
 
 async function correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence) {
   const pending = draft.materialPending;
-  if (!pending?.sku || pending.cantidad == null || pending.lote || (pending.damageReport && !pending.replacementDecision)) {
+  if (!pending?.sku || (pending.cantidad == null && !pending.quantityNeedsVerification)
+    || pending.lote || (pending.damageReport && !pending.replacementDecision)) {
     throw guideError('No hay una reposición pendiente de lote para corregir. No cambié el borrador.');
   }
   const data = structuredMaterialData(rawText, advance, evidence);
@@ -1661,14 +1682,42 @@ async function correctPendingReplacementQuantity(db, draft, order, rawText, adva
   }
 
   const choice = draft.materialChoice;
-  const location = choice?.target === 'pending' && choice.sku === pending.sku ? choice.ubicacion : undefined;
+  const location = choice?.target === 'pending' && choice.sku === pending.sku ? choice.ubicacion : pending.quantityLookupLocation;
   pending.cantidad = data.cantidad;
+  delete pending.quantityNeedsVerification;
+  delete pending.quantityLookupLocation;
   await startLotChoice(db, draft, order, 'pending', null, location);
+}
+
+async function holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence) {
+  const pending = draft.materialPending;
+  if (!pending?.sku || (pending.cantidad == null && !pending.quantityNeedsVerification)
+    || pending.lote || (pending.damageReport && !pending.replacementDecision)) {
+    throw guideError('No hay una reposición pendiente de lote para verificar su cantidad. No cambié el borrador.');
+  }
+  const { producto } = structuredMaterialData(rawText, advance, evidence);
+  const materials = await orderMaterials(db, order.id);
+  const product = await resolveProductReference(db, producto, {
+    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
+  });
+  if (product.siigo_code !== pending.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
+  if ([...(draft.materials || []), ...(draft.materialQueue || [])].some(item => item.sku === pending.sku)) {
+    throw guideError('Hay más de una reposición de ese insumo. Indica cuál quieres corregir; no cambié el borrador.');
+  }
+  const choice = draft.materialChoice;
+  if (choice?.target === 'pending' && choice.sku === pending.sku) {
+    pending.quantityLookupLocation = choice.ubicacion;
+    draft.materialChoice = null;
+  }
+  pending.cantidad = null;
+  pending.quantityNeedsVerification = true;
+  draft.lotValidationMessage = null;
 }
 
 async function discardPendingReplacementOrigin(db, draft, order, rawText, advance, evidence) {
   const item = draft.materialPending;
-  if (!item?.sku || item.cantidad == null || item.lote || (item.damageReport && !item.replacementDecision)) {
+  if (!item?.sku || (item.cantidad == null && !item.quantityNeedsVerification)
+    || item.lote || (item.damageReport && !item.replacementDecision)) {
     throw guideError('No hay una reposición pendiente de lote para descartar su origen. No cambié el borrador.');
   }
   const { producto } = structuredMaterialData(rawText, advance, evidence);
@@ -1678,7 +1727,7 @@ async function discardPendingReplacementOrigin(db, draft, order, rawText, advanc
   });
   if (product.siigo_code !== item.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
   const choice = draft.materialChoice;
-  const activeOrigin = choice?.target === 'pending' && choice.sku === item.sku ? choice.ubicacion : item.ubicacion;
+  const activeOrigin = choice?.target === 'pending' && choice.sku === item.sku ? choice.ubicacion : item.quantityLookupLocation ?? item.ubicacion;
   const discarded = groundedLookupLocation(evidence, advance.ubicacion_descartada);
   if (!discarded || discarded !== (item.discardedOrigin || activeOrigin)?.toUpperCase()) {
     throw guideError('Indica cuál de los orígenes de la reposición pendiente estás descartando. No cambié el borrador.');
@@ -1691,6 +1740,7 @@ function setPendingOriginDiscarded(draft, discarded) {
   const choice = draft.materialChoice;
   item.ubicacion = null;
   item.discardedOrigin = discarded;
+  delete item.quantityLookupLocation;
   if (choice?.target === 'pending' && choice.sku === item.sku) draft.materialChoice = null;
   draft.lotValidationMessage = null;
 }
@@ -1727,12 +1777,13 @@ async function structuredCloseMaterialIntent(input) {
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
   const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
+  const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
   const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
   const recoveryRequiresDiscard = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !discardsOrigin && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
@@ -1745,7 +1796,8 @@ async function structuredCloseMaterialIntent(input) {
   }
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
-      : correctsPending ? ['producto', 'cantidad'] : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesLots ? ['ubicacion'] : [];
+      : correctsPending ? ['producto', 'cantidad'] : holdsQuantity ? ['producto']
+        : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
@@ -1763,7 +1815,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !correctsPending && !discardsOrigin && !searchesLots && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
@@ -1777,6 +1829,10 @@ async function structuredCloseMaterialIntent(input) {
     const draft = structuredClone(current?.orderId ? current : { orderId: prior.orderId, conforming: null,
       waste: null, reason: null, location: null, materials: [], materialsAnswered: false, reviewShown: false });
     let recoveredOriginDiscard = false;
+    if (draft.materialPending?.quantityNeedsVerification
+      && (reportsDamage || reportsReplacement || reportsNone || searchesLots || decidesReplacement)) {
+      throw guideError('Primero indícame cuántas unidades repusiste después de comprobar la cantidad. No seleccioné lote.');
+    }
     if (draft.materialPending?.discardedOrigin && (reportsDamage || reportsReplacement || reportsNone)) {
       throw guideError('Verifica primero el origen de la reposición pendiente. No cambié el borrador.');
     }
@@ -1804,6 +1860,8 @@ async function structuredCloseMaterialIntent(input) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
     } else if (correctsPending) {
       await correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
+    } else if (holdsQuantity) {
+      await holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (discardsOrigin) {
       await discardPendingReplacementOrigin(db, draft, order, rawText, advance, evidence);
     } else if (reportsNone) {
@@ -1964,6 +2022,9 @@ async function advanceCloseGuide({ db, userId, from, rawText, params = {}, impli
   const prior = await pendingCloseDraft(db, userId);
   if (requiredDraftOrderId !== null && prior?.orderId !== requiredDraftOrderId) {
     throw guideError('El borrador activo cambió. Revisa el cierre antes de registrar la reposición.');
+  }
+  if (prior?.materialPending?.quantityNeedsVerification) {
+    return { message: quantityVerificationMessage(prior.orderId, prior.materialPending), draft: prior };
   }
   if (prior?.materialPending?.discardedOrigin) {
     return { message: originVerificationMessage(prior.orderId, prior.materialPending), draft: prior };
@@ -2161,4 +2222,5 @@ async function advanceCloseGuide({ db, userId, from, rawText, params = {}, impli
 }
 
 module.exports = { advanceCloseGuide, closeFields, closeOrderReference, confirmed,
-  finishDraft, guideSummary, isCloseFollowup, isUncertainConformingCount, parseMaterialSegments, pendingCloseDraft };
+  finishDraft, guideSummary, hasUncertainReplacementQuantity, isCloseFollowup, isUncertainConformingCount,
+  parseMaterialSegments, pendingCloseDraft, unresolvedReplacementCountSubject };
