@@ -311,6 +311,40 @@ test('log 23586: BUSCAR_LOTES mal enrutado solo muestra opciones de la reposici�
   }
 });
 
+test('la elección por audio que llega desde BBC se aplica solo a la lista vigente del borrador', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'Ya miré la etiqueta de la caja; coincide con el segundo lote que me mostraste. Anota ese para las tres tapas.';
+  const pending = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3,
+    lote: null, ubicacion: 'A8', motivo: 'ruptura' };
+  closeDraft = JSON.stringify({ orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [], materialsAnswered: false, reviewShown: false,
+    materialPending: pending, materialChoice: { target: 'pending', index: null, sku: pending.sku,
+      producto: pending.producto, cantidad: 3, unidad: 'und', ubicacion: 'A8', page: 0,
+      options: [{ lote: 'PRIMER-LOTE', ubicacion: 'A8', disponible: 20 },
+        { lote: 'SEGUNDO-LOTE', ubicacion: 'A8', disponible: 30 }] } });
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const params = { avance_materiales: { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 2, evidencia: phrase } };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+    const res = await invoke(action, phrase, params, phrase, false, phrase, { body: { info, kw: 'g0m@s' } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, 'ELEGIR_LOTE_REPOSICION');
+    assert.equal(res.body.context.inventory_changed, false);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.materialPending, null);
+    assert.equal(draft.materialChoice, null);
+    assert.equal(draft.materials.length, 1);
+    assert.equal(draft.materials[0].lote, 'SEGUNDO-LOTE');
+    assert.equal(draft.materials[0].cantidad, 3);
+    assert.equal(draft.location, 'C2');
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('log 23596: corregir una reposición sin partida cambia la cantidad y conserva el filtro A18', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'al final cambié una sola tapa, no dos';

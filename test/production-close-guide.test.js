@@ -233,6 +233,65 @@ function pendingDecisionDraft(materials = []) {
     } };
 }
 
+test('la elección ordinal de BBC usa las opciones vigentes y completa solo la reposición pendiente', async () => {
+  const options = [
+    { lote: 'TAPAS-B11-1', ubicacion: 'B11', disponible: 20 },
+    { lote: 'TPGG-2610-A', ubicacion: 'B11', disponible: 20 },
+    { lote: 'TAPAS-B11-3', ubicacion: 'B11', disponible: 20 },
+  ];
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló',
+    wasteClassified: true, location: 'C2', materials: [], materialsAnswered: false, reviewShown: false,
+    materialPending: { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3,
+      lote: null, ubicacion: 'B11', motivo: 'se rajaron al apretarlas' },
+    materialChoice: { target: 'pending', index: null, sku: '00001-TPBI', producto: 'Tapas',
+      cantidad: 3, unidad: 'und', ubicacion: 'B11', page: 0, options } };
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft,
+    stockLocations: { 'TPGG-2610-A': 'B11' }, replacementOptions: options, ...extra });
+  const db = makeDb();
+  const audio = 'Ya miré la etiqueta de la caja; coincide con el segundo lote que me mostraste. Anota ese para las tres tapas.';
+  const send = (rawText = audio, { connection = db, opcion = 2, evidence = rawText, fields = {} } = {}) =>
+    advanceCloseGuide({ db: connection, userId: 7, implicitContext: true, rawText, params: { avance_materiales: {
+      intencion: 'ELEGIR_LOTE_REPOSICION', opcion, evidencia: evidence, ...fields,
+    } } });
+  for (const phrase of ['¿Cuál es el segundo lote?', 'No elijas el segundo lote', 'No verifiqué el segundo lote',
+    'Creo que era el segundo lote', 'El segundo lote o el tercero', 'No el segundo lote; mejor el tercer lote']) {
+    await assert.rejects(send(phrase), /opción de lote verificaste/u, phrase);
+  }
+  await assert.rejects(send(audio, { opcion: 3 }), /opción de lote verificaste/u);
+  await assert.rejects(send('No es el segundo lote.', { evidence: 'el segundo lote' }), /opción de lote verificaste/u);
+  await assert.rejects(send(audio, { fields: { lote: 'TPGG-2610-A' } }), /datos de la reposición/u);
+  await assert.rejects(send(audio, { connection: makeDb({ ...initialDraft, materialChoice: null }) }), /opciones vigentes/u);
+  await assert.rejects(send(audio, { connection: makeDb({ ...initialDraft,
+    materialPending: { ...initialDraft.materialPending, cantidad: 2 } }) }), /opciones vigentes/u);
+  assert.equal(db.writes.length, 0);
+
+  const wrongPage = makeDb({ ...initialDraft, materialChoice: { ...initialDraft.materialChoice, page: 1 } });
+  const notVisible = await send(audio, { connection: wrongPage });
+  assert.equal(notVisible.draft.materialPending.lote, null);
+  assert.match(notVisible.message, /no está en la página mostrada/u);
+  const unavailable = await send(audio, { connection: makeDb(initialDraft, { invalidLots: ['TPGG-2610-A'] }) });
+  assert.equal(unavailable.draft.materialPending.lote, null);
+  assert.match(unavailable.message, /ya no está disponible/u);
+
+  const result = await send();
+  assert.equal(result.materialIntent, 'ELEGIR_LOTE_REPOSICION');
+  assert.equal(result.draft.materialPending, null);
+  assert.equal(result.draft.materialChoice, null);
+  assert.equal(result.draft.materials.length, 1);
+  assert.equal(result.draft.materials[0].lote, 'TPGG-2610-A');
+  assert.equal(result.draft.materials[0].ubicacion, 'B11');
+  assert.equal(result.draft.materials[0].cantidad, 3);
+  assert.equal(result.draft.materials[0].motivo, 'se rajaron al apretarlas');
+  assert.equal(result.draft.conforming, 18);
+  assert.equal(result.draft.waste, 2);
+  assert.equal(result.draft.location, 'C2');
+  assert.equal(result.params, undefined);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+  await assert.rejects(send(), /opciones vigentes/u);
+  assert.equal(db.writes.length, 1);
+});
+
 test('sí repuso pero no recuerda el lote: el contrato anterior no vuelve a preguntar si repuso', async () => {
   const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft() });
   const base = { db, userId: 7, params: { avance_materiales: { confirmacion_reposicion: true } } };

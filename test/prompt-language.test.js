@@ -60,6 +60,7 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /DESCARTAR_ORIGEN_REPOSICION[^\n]+No uses `BUSCAR_LOTES` sin filtro/u);
   assert.match(contract, /"intencion":"DESCARTAR_ORIGEN_REPOSICION","producto":"tapas","ubicacion_descartada":"A8"/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]+No uses `conteo_conformes`/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /el segundo lote que me mostraste[^\n]+"intencion":"ELEGIR_LOTE_REPOSICION","opcion":2[^\n]+lista vigente del borrador/u);
   assert.match(contract, /"intencion":"CANTIDAD_REPOSICION_POR_VERIFICAR","producto":"tapas","evidencia":/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });

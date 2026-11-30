@@ -317,6 +317,10 @@ function directMaterialCause(text) {
 }
 
 const LOT_OPTIONS_PER_PAGE = 8;
+const LOT_ORDINALS = Object.freeze({ primera: 1, primero: 1, segunda: 2, segundo: 2,
+  tercera: 3, tercero: 3, cuarta: 4, cuarto: 4, quinta: 5, quinto: 5,
+  sexta: 6, sexto: 6, septima: 7, septimo: 7, octava: 8, octavo: 8,
+  novena: 9, noveno: 9, decima: 10, decimo: 10 });
 
 function lotOptionNumber(text) {
   const raw = normalize(text).replace(/[.!?]+$/u, '');
@@ -324,9 +328,25 @@ function lotOptionNumber(text) {
   if (match) return Number(match[1]);
   const spoken = /^(?:(?:la|el)\s+)?(?:opcion|lote|numero)\s+(uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)$/u.exec(raw);
   if (spoken) return NUMBER_WORDS[spoken[1]];
-  const ordinals = { primera: 1, primero: 1, segunda: 2, segundo: 2,
-    tercera: 3, tercero: 3, cuarta: 4, cuarto: 4, quinta: 5, quinto: 5 };
-  return ordinals[/^(?:(?:la|el)\s+)?(primera|primero|segunda|segundo|tercera|tercero|cuarta|cuarto|quinta|quinto)(?:\s+(?:opcion|lote))?$/u.exec(raw)?.[1]] || null;
+  const ordinal = /^(?:(?:la|el)\s+)?(primera|primero|segunda|segundo|tercera|tercero|cuarta|cuarto|quinta|quinto)(?:\s+(?:opcion|lote))?$/u.exec(raw)?.[1];
+  return LOT_ORDINALS[ordinal] || null;
+}
+
+function groundedLotSelection(text, option) {
+  const raw = normalize(text);
+  if (/[?¿]/u.test(raw) || /\b(?:tal vez|quizas?|creo que|puede que|podria|no se si|no estoy segur[oa]|descart[aoe]|muestrame|mostrame|dime|cual|por si acaso)\b/u.test(raw)
+    || /\bno\s+(?:he\s+)?(?:es|era|el|la|coincide|elijas?|uses?|escojas?|selecciones?|anotes?|quiero|verifiqu[eé]|verificado|vi|visto|coteje|cotejado|comprobe|comprobado)\b/u.test(raw)) return false;
+  const short = lotOptionNumber(raw);
+  if (short != null) return short === option;
+
+  // BBC determines the intent; these patterns only verify the referenced option and reject alternatives.
+  const ordinals = Object.keys(LOT_ORDINALS).join('|');
+  const numbers = Object.keys(NUMBER_WORDS).join('|');
+  if (new RegExp(`\\b(?:o|u)\\s+(?:(?:el|la|numero|lote|opcion)\\s+)*(?:${ordinals}|${numbers}|\\d+)\\b`, 'u').test(raw)) return false;
+  const spoken = new RegExp(`\\b(?:(${ordinals})\\s+(?:opcion|lote)|(?:opcion|lote)\\s+(?:numero\\s+)?#?\\s*(${numbers}|\\d{1,2}))\\b`, 'gu');
+  const mentioned = [...raw.matchAll(spoken)].map(([, ordinal, number]) =>
+    ordinal ? LOT_ORDINALS[ordinal] : quantity(number));
+  return mentioned.length > 0 && mentioned.every(value => value === option);
 }
 
 function lotChoicePrompt(choice) {
@@ -404,6 +424,11 @@ async function applyLotChoice(db, draft, order, text) {
   }
   const number = lotOptionNumber(text);
   if (number == null) return false;
+  return selectLotChoice(db, draft, order, number);
+}
+
+async function selectLotChoice(db, draft, order, number) {
+  const choice = draft.materialChoice;
   const option = choice.options[number - 1];
   if (!option || Math.floor((number - 1) / LOT_OPTIONS_PER_PAGE) !== choice.page) {
     draft.lotValidationMessage = `La opción ${number} no está en la página mostrada. Elige una de las opciones visibles; no se modificó inventario.`;
@@ -1820,16 +1845,20 @@ async function structuredCloseMaterialIntent(input) {
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
   const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
+  const selectsLot = advance.intencion === 'ELEGIR_LOTE_REPOSICION';
   const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
   const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
   const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
+  if (selectsLot && (report || mixed || input.recoveredEnvelope)) {
+    throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
+  }
   checkDraftFields(params, report ? ['reporte_cierre', 'id_orden'] : mixed
     ? ['avance_materiales', 'id_orden', 'editar_borrador', 'evidencia'] : ['avance_materiales', 'id_orden'],
     'Envía solo la acción de reposición. El cierre se confirma por separado.');
@@ -1839,12 +1868,16 @@ async function structuredCloseMaterialIntent(input) {
   }
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
-      : correctsPending ? ['producto', 'cantidad'] : holdsQuantity ? ['producto']
+      : correctsPending ? ['producto', 'cantidad'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
         : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
   if (hasMaterials && (evidence != null || !reportsReplacement)) assertDraftEvidence(rawText, evidence);
+  if (selectsLot && (!Number.isSafeInteger(advance.opcion) || advance.opcion < 1
+    || !groundedLotSelection(evidence, advance.opcion) || !groundedLotSelection(rawText, advance.opcion))) {
+    throw guideError('¿Cuál opción de lote verificaste? Indica un solo número de la lista. No cambié el borrador.');
+  }
   let items;
   if (reportsReplacement) {
     if ((!report && noReplacements(rawText)) || replacementsFinished(rawText)) throw guideError('¿Qué insumo repusiste? No cambié el borrador.');
@@ -1909,6 +1942,16 @@ async function structuredCloseMaterialIntent(input) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
     } else if (correctsPending) {
       await correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
+    } else if (selectsLot) {
+      const choice = draft.materialChoice;
+      const line = draft.materialPending;
+      if (choice?.target !== 'pending' || !line?.sku || line.lote || line.discardedOrigin || line.quantityNeedsVerification
+        || (line.damageReport && !line.replacementDecision) || line.sku !== choice.sku
+        || Number(line.cantidad) !== Number(choice.cantidad)
+        || JSON.stringify(choice) !== JSON.stringify(prior.materialChoice)) {
+        throw guideError('No hay opciones vigentes para esa reposición. Pide de nuevo los lotes disponibles; no cambié el borrador.');
+      }
+      await selectLotChoice(db, draft, order, advance.opcion);
     } else if (holdsQuantity) {
       await holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (discardsOrigin) {
@@ -1952,7 +1995,7 @@ async function structuredCloseMaterialIntent(input) {
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
     }
-    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement) && completeCloseDraft(draft);
+    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
