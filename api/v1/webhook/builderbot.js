@@ -1829,7 +1829,8 @@ module.exports = async (req, res) => {
 
     const editingDraft = Object.hasOwn(params, 'editar_borrador');
     const materialCloseIntent = action === 'CERRAR_ORDEN_PRODUCCION'
-      && params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion');
+      && (Object.hasOwn(params, 'reporte_cierre')
+        || (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion')));
     if (editingDraft || materialCloseIntent) {
       const receptionEdit = action === 'AVANZAR_RECEPCION_GUIADA_OC';
       if (editingDraft && (params.editar_borrador !== true || (!receptionEdit && action !== 'CERRAR_ORDEN_PRODUCCION'))) {
@@ -1860,6 +1861,7 @@ module.exports = async (req, res) => {
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const context = receptionEdit ? { reception: guidedReceptionContext(result) } : {
         inventory_changed: false,
+        ...(result.closeReport ? { close_report: true } : {}),
         ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
         ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
       };

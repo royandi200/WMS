@@ -31,17 +31,22 @@ test('WMS classifier prompt preserves the active close and separates edits from 
   assert.match(close, /"partida":2,"lote":"LT-305"/u);
   assert.match(close, /Corrige a cuatro conformes y cierra» solo envía la edición/u);
   assert.match(close, /confirmación final se responde por separado/u);
+  assert.match(close, /Los ejemplos son orientativos, no frases obligatorias/u);
+  assert.match(close, /aunque hable primero de los insumos[^\n]+`reporte_cierre`/u);
+  assert.match(close, /Si corrige ambos[^\n]+el campo de terminado y `material`/u);
 });
 
 test('WMS classifier prompt keeps replenishment replies separate from draft edits', () => {
   const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
   const contract = prompt.split('**Contrato de reposición en el cierre (prioridad).**')[1]?.split('Obligatorios:')[0];
   assert.ok(contract);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /\*\*Prioridad de cierre: identifica qué se dañó[^\n]+REPORTAR_DANO[^\n]+prevalece/u);
   assert.match(contract, /nunca lo mezcles con `avance_materiales` ni con `materiales_repuestos`/u);
   assert.match(contract, /«No repuse material», «No repuse ningún insumo»[^\n]*`"params":\{\}`/u);
-  assert.match(contract, /«No, esas tapas no las repuse»[^\n]*no invalida las reposiciones/u);
+  assert.match(contract, /«No, esas tapas no las repuse»[^\n]*no invalida otras reposiciones/u);
   assert.match(contract, /«No hay más»[^\n]*No lo conviertas en «no repuse material»/u);
   assert.match(contract, /no uses `merma_pt` ni `motivo_merma_pt`[^\n]*"intencion":"REPORTAR_DANO"/u);
   assert.match(contract, /"REGISTRAR_REPOSICION"[^\n]+propia `evidencia` literal/u);
   assert.match(contract, /"intencion":"BUSCAR_LOTES"[^\n]*nunca selecciona un lote/u);
+  assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });

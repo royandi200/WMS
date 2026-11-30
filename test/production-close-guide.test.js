@@ -160,6 +160,143 @@ test('una reposición interpretada por el LLM admite una frase indirecta y no in
   assert.match(result.message, /Elige el lote que verificaste físicamente/u);
 });
 
+function pendingDecisionDraft(materials = []) {
+  return { orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',
+    materials, materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: null,
+    } };
+}
+
+test('sí repuso pero no recuerda el lote: el contrato anterior no vuelve a preguntar si repuso', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft() });
+  const base = { db, userId: 7, params: { avance_materiales: { confirmacion_reposicion: true } } };
+  const unsure = await advanceCloseGuide({ ...base, rawText: 'Sí, pero no las repuse' });
+  assert.equal(unsure.draft.materialPending.replacementDecision, null);
+  const result = await advanceCloseGuide({ ...base, rawText: 'Sí, las repuse, pero no recuerdo el lote' });
+  assert.equal(result.draft.materialPending.replacementDecision, true);
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.reviewShown, false);
+  assert.match(result.message, /Lotes disponibles/u);
+  assert.doesNotMatch(result.message, /¿Repusiste|confirmo cierre/u);
+});
+
+test('la decisión del LLM permite afirmar y filtrar por ubicación sin confirmar el lote ni el cierre', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft(), replacementOptions: [
+    { lote: 'LOTE-A8', ubicacion: 'A8', disponible: 9 },
+    { lote: 'LOTE-A18', ubicacion: 'A18', disponible: 20 },
+  ] });
+  const base = { db, userId: 7, implicitContext: true };
+  const phrase = 'Tocó poner unas nuevas de A18; el número no me lo sé';
+  const send = (extra = {}) => advanceCloseGuide({ ...base, rawText: phrase, params: { avance_materiales: {
+    intencion: 'DECIDIR_REPOSICION', confirmacion_reposicion: true, evidencia: phrase, ubicacion: 'A18', ...extra,
+  } } });
+  await assert.rejects(send({ lote_reposicion: 'LOTE-A18' }), /lote que cotejaste/u);
+  const result = await send();
+  assert.equal(result.draft.materialPending.replacementDecision, true);
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.reviewShown, false);
+  assert.equal(result.draft.waste, 0);
+  assert.equal(result.draft.location, 'C1');
+  assert.equal(result.draft.materials.length, 0);
+  assert.match(result.message, /LOTE-A18/u);
+  assert.doesNotMatch(result.message, /LOTE-A8|confirmo cierre/u);
+  assert.equal((await advanceCloseGuide({ ...base, rawText: 'Confirmo cierre OP ID 103' })).params, undefined);
+});
+
+test('negar la reposición del insumo en curso no borra una reposición anterior', async () => {
+  const prior = { sku: '00035-LNTP60', producto: 'LINER TARRO x 60', unidad: 'und', cantidad: 1,
+    motivo: 'ruptura', lote: 'R5-260923-LINER', ubicacion: 'A14' };
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft([prior]) });
+  const phrase = 'Esas tapas quedaron aparte; no las cambiamos';
+  const result = await advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText: phrase, params: { avance_materiales: {
+    intencion: 'DECIDIR_REPOSICION', confirmacion_reposicion: false, evidencia: phrase,
+  } } });
+  assert.equal(result.draft.materialPending, null);
+  assert.deepEqual(result.draft.materials, [prior]);
+  assert.equal(result.draft.waste, 0);
+  assert.equal(result.draft.reviewShown, false);
+});
+
+test('una decisión afirmativa con el lote cotejado completa solo la reposición del borrador', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft() });
+  const phrase = 'Claro, las tomé de la partida ACC 260910 TPBI';
+  const result = await advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText: phrase, params: {
+    avance_materiales: { intencion: 'DECIDIR_REPOSICION', confirmacion_reposicion: true,
+      evidencia: phrase, lote_reposicion: 'ACC-260910-TPBI' },
+  } });
+  assert.equal(result.params, undefined);
+  assert.equal(result.draft.materialPending, null);
+  assert.equal(result.draft.materials[0].lote, 'ACC-260910-TPBI');
+  assert.equal(result.draft.materials[0].cantidad, 2);
+  assert.equal(result.draft.reviewShown, true);
+});
+
+test('un reporte completo abre un borrador aunque el audio mencione la reposición primero', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10 });
+  const replacement = 'tomé una tapa nueva del lote ACC-260910-TPBI porque se partió';
+  const finished = 'quedaron ocho buenas en C2 y dos no conformes por sello defectuoso';
+  const rawText = `Para la OP ID 103, ${replacement}; del producto terminado ${finished}`;
+  const report = { terminado: { conformes: 8, merma_pt: 2, motivo_merma_pt: 'sello defectuoso',
+    ubicacion_pt: 'C2', evidencia: finished }, reposicion: { intencion: 'REGISTRAR_REPOSICION', items: [
+    { producto: 'tapa', cantidad: 1, lote: 'ACC-260910-TPBI', motivo: 'se partió', evidencia: replacement },
+  ] } };
+  await assert.rejects(advanceCloseGuide({ db, userId: 7, rawText: `${replacement}; ${finished}`,
+    params: { id_orden: 103, reporte_cierre: report } }), /Indica el OP ID/u);
+  const result = await advanceCloseGuide({ db, userId: 7, rawText, params: { id_orden: 103, reporte_cierre: report } });
+  assert.equal(result.closeReport, true);
+  assert.equal(result.params, undefined);
+  assert.equal(result.draft.orderId, 103);
+  assert.equal(result.draft.waste, 2);
+  assert.equal(result.draft.reason, 'sello defectuoso');
+  assert.equal(result.draft.materials[0].motivo, 'se partió');
+  assert.equal(result.draft.reviewShown, true);
+  assert.match(result.message, /Resumen para confirmar/u);
+});
+
+test('un reporte parcial conserva el terminado y mantiene el cierre bloqueado si no conoce el lote', async () => {
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
+    orderId: 103, conforming: null, waste: null, location: null,
+    materials: [], materialsAnswered: false, reviewShown: false,
+  } });
+  const replacement = 'para reemplazar las que se rompieron usé dos tapas de A8';
+  const finished = 'por ahora conté ocho buenas';
+  const rawText = `${replacement}; ${finished}`;
+  const result = await advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText, params: { reporte_cierre: {
+    terminado: { conformes: 8, evidencia: finished }, reposicion: { intencion: 'REGISTRAR_REPOSICION', items: [
+      { producto: 'tapas', cantidad: 2, ubicacion: 'A8', motivo: 'se rompieron', evidencia: replacement },
+    ] },
+  } } });
+  assert.equal(result.draft.conforming, 8);
+  assert.equal(result.draft.waste, null);
+  assert.equal(result.draft.location, null);
+  assert.equal(result.draft.materialPending.ubicacion, 'A8');
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.materialChoice.ubicacion, 'A8');
+  assert.equal(result.draft.reviewShown, false);
+  assert.doesNotMatch(result.message, /confirmo cierre/u);
+});
+
+test('un reporte sin reposición permite revisar el cierre, pero no borra reposiciones previas', async () => {
+  const finished = 'dejé las diez buenas en C2 y ninguna salió mal';
+  const noReplacement = 'no hizo falta sacar insumos extra';
+  const params = { reporte_cierre: {
+    terminado: { conformes: 10, merma_pt: 0, ubicacion_pt: 'C2', evidencia: finished },
+    reposicion: { intencion: 'SIN_REPOSICION', evidencia: noReplacement },
+  } };
+  const initialDraft = { orderId: 103, conforming: null, waste: null, location: null,
+    materials: [], materialsAnswered: false, reviewShown: false };
+  const input = { userId: 7, implicitContext: true, rawText: `${finished}; ${noReplacement}`, params };
+  const result = await advanceCloseGuide({ ...input, db: fakeDb({ orderId: 103, planned: 10, initialDraft }) });
+  assert.equal(result.draft.materialsAnswered, true);
+  assert.equal(result.draft.reviewShown, true);
+  assert.equal(result.params, undefined);
+
+  const db = fakeDb({ orderId: 103, planned: 10, initialDraft: { ...initialDraft,
+    materials: [{ sku: '00001-TPBI', cantidad: 1, lote: 'ACC-260910-TPBI' }] } });
+  await assert.rejects(advanceCloseGuide({ ...input, db }), /Ya hay reposiciones anotadas o pendientes/u);
+});
+
 test('cierre guiado conserva datos entre audios y solo entrega parámetros tras revisar y confirmar', async () => {
   const db = fakeDb();
   const base = { db, userId: 7 };

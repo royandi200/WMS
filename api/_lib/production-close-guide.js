@@ -6,8 +6,9 @@ const { assertDraftEvidence, checkDraftFields } = require('./builderbot-draft-in
 
 const NUMBER_WORDS = Object.freeze({ cero: 0, ninguna: 0, ninguno: 0,
   una: 1, un: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
-  seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 });
-const NUMBER = '(\\d+(?:[.,]\\d+)?|cero|ninguna|ninguno|una|un|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)';
+  seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, trece: 13,
+  catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17, dieciocho: 18, diecinueve: 19, veinte: 20, cien: 100 });
+const NUMBER = '(\\d+(?:[.,]\\d+)?|' + Object.keys(NUMBER_WORDS).join('|') + ')';
 
 function guideError(message, status = 409) {
   return Object.assign(new Error(message), { status });
@@ -925,9 +926,11 @@ async function applyMaterialReport(db, draft, order, text, params) {
         draft.materialsAnswered = false;
         return;
       }
-      const affirmative = (/^si\b/u.test(answer)
-        || /\b(?:repuse|reponi|repusimos|saque|sacamos|fueron\s+sacad[oa]s?)\b/u.test(answer))
-        && !/\b(?:no|sin)\b/u.test(answer);
+      const explicitlyDeniesReplacement = /\bno\s+(?:(?:las?|los?)\s+)?(?:repuse|reponi|repusimos|saque|sacamos)\b/u.test(answer);
+      const affirmative = !explicitlyDeniesReplacement
+        && ((aiAdvance.confirmacion_reposicion === true && /^si\b/u.test(answer))
+          || ((/^si\b/u.test(answer) || /\b(?:repuse|reponi|repusimos|saque|sacamos|fueron\s+sacad[oa]s?)\b/u.test(answer))
+          && !/\b(?:no|sin)\b/u.test(answer)));
       if (affirmative || (aiAdvance.confirmacion_reposicion === true && aiLot
         && !/\b(?:no|sin)\b/u.test(answer))) {
         pending.replacementDecision = true;
@@ -1504,6 +1507,33 @@ async function recoverMaterialDraft(input, prior, reason, advance = {}) {
   return { ...result, materialDraftRecovery: reason };
 }
 
+function hasReportedQuantity(evidence, amount) {
+  return [...normalize(evidence).matchAll(new RegExp('\\b' + NUMBER + '\\b', 'gu'))].some(match => quantity(match[0]) === amount);
+}
+
+function validateFinishedReportEvidence(rawText, data) {
+  const fields = ['conformes', 'merma_pt', 'motivo_merma_pt', 'ubicacion_pt'];
+  checkDraftFields(data, ['evidencia', ...fields], 'Indica el resultado del producto terminado.');
+  assertDraftEvidence(rawText, data.evidencia);
+  if (!fields.some(key => Object.hasOwn(data, key))) throw guideError('Indica qué dato del terminado quieres registrar.');
+  for (const key of ['conformes', 'merma_pt']) {
+    if (Object.hasOwn(data, key) && !hasReportedQuantity(data.evidencia, data[key])) {
+      throw guideError('Indica las cantidades del producto terminado que acabas de verificar.');
+    }
+  }
+  if ((data.merma_pt > 0 || data.motivo_merma_pt) && materialLossCandidate(data.evidencia)
+    && !explicitFinishedWaste(data.evidencia)) {
+    throw guideError('Separa los daños de insumos de las unidades terminadas no conformes.');
+  }
+  if (Object.hasOwn(data, 'ubicacion_pt') && !groundedLocationHint(data.evidencia, data.ubicacion_pt)) {
+    throw guideError('Indica la ubicación del terminado que acabas de mencionar.');
+  }
+  if (Object.hasOwn(data, 'motivo_merma_pt')
+    && !normalize(data.evidencia).includes(normalize(data.motivo_merma_pt))) {
+    throw guideError('Indica la causa del producto terminado no conforme.');
+  }
+}
+
 function structuredMaterialData(rawText, data, evidence) {
   assertDraftEvidence(rawText, evidence);
   const words = value => normalize(value).replace(/[^a-z0-9-]+/gu, ' ').trim();
@@ -1512,7 +1542,7 @@ function structuredMaterialData(rawText, data, evidence) {
   if (!mentions(producto)) throw guideError('Indica qué insumo de esta OP reportas.');
   const cantidad = data.cantidad ?? null;
   if (cantidad != null && (!Number.isFinite(cantidad) || cantidad <= 0 || cantidad !== Number(cantidad.toFixed(3))
-    || ![...normalize(evidence).matchAll(new RegExp('\\b' + NUMBER + '\\b', 'gu'))].some(match => quantity(match[0]) === cantidad))) {
+    || !hasReportedQuantity(evidence, cantidad))) {
     throw guideError('Indica la cantidad del insumo en la unidad que muestra la OP.');
   }
   const cause = data.motivo == null ? null : draftFieldText(data.motivo, 255, 'el motivo');
@@ -1524,39 +1554,98 @@ function structuredMaterialData(rawText, data, evidence) {
   return { producto, cantidad, motivo: cleanMaterialCause(cause), lote, ubicacion };
 }
 
+async function decideDamagedMaterialReplacement(db, draft, order, advance, evidence) {
+  const pending = draft.materialPending;
+  if (!pending?.damageReport || !pending.sku || pending.cantidad == null || pending.lote) {
+    throw guideError('No hay un insumo dañado pendiente de esa decisión. Revisa el borrador antes de continuar.');
+  }
+  const replaced = advance.confirmacion_reposicion;
+  if (typeof replaced !== 'boolean') throw guideError('¿Repusiste el insumo que está en curso?');
+  if (!replaced) {
+    if (advance.lote_reposicion != null || advance.ubicacion != null) throw guideError('Si no lo repusiste, no indiques un lote ni una ubicación de reposición.');
+    draft.materialPending = null;
+    draft.materialChoice = null;
+    draft.materialsAnswered = false;
+    promoteQueuedMaterial(draft);
+    return;
+  }
+  const lot = advance.lote_reposicion == null ? null : groundedLotHint(evidence, advance.lote_reposicion);
+  const location = advance.ubicacion == null ? null : groundedLocationHint(evidence, advance.ubicacion);
+  if (advance.lote_reposicion != null && !lot) throw guideError('Indica el lote que cotejaste o dime de qué ubicación tomaste el insumo.');
+  if (advance.ubicacion != null && !location) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
+
+  const previousLocation = draft.materialChoice?.target === 'pending' ? draft.materialChoice.ubicacion : null;
+  pending.replacementDecision = true;
+  pending.ubicacion = location || pending.ubicacion || previousLocation || null;
+  pending.lote = lot;
+  draft.materialChoice = null;
+  finishPendingDamage(draft);
+  await validateDraftReplacementLots(db, draft, order);
+  if (draft.materialPending?.sku && !draft.materialPending.lote) {
+    await startLotChoice(db, draft, order, 'pending');
+  } else if (!draft.materialPending && draft.materials.some(item => item.sku && item.cantidad != null && !item.lote)) {
+    await startLotChoice(db, draft, order, 'existing', draft.materials.findIndex(item => !item.lote));
+  }
+}
+
 async function structuredCloseMaterialIntent(input) {
   const { db, userId, rawText, params } = input;
-  const advance = params.avance_materiales;
+  const report = params.reporte_cierre;
+  const finished = report?.terminado;
+  const advance = report?.reposicion ?? params.avance_materiales ?? {};
   const reportsDamage = advance.intencion === 'REPORTAR_DANO';
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
-  if (!reportsDamage && !reportsReplacement && advance.intencion !== 'BUSCAR_LOTES') throw guideError('Indica qué quieres revisar de la reposición.');
+  const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
+  const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
+  const searchesLots = advance.intencion === 'BUSCAR_LOTES';
+  const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !reportsNone && !searchesLots) {
+    throw guideError('Indica qué quieres revisar de la reposición.');
+  }
   const mixed = params.editar_borrador === true;
-  checkDraftFields(params, mixed ? ['avance_materiales', 'id_orden', 'editar_borrador', 'evidencia'] : ['avance_materiales', 'id_orden'],
+  checkDraftFields(params, report ? ['reporte_cierre', 'id_orden'] : mixed
+    ? ['avance_materiales', 'id_orden', 'editar_borrador', 'evidencia'] : ['avance_materiales', 'id_orden'],
     'Envía solo la acción de reposición. El cierre se confirma por separado.');
-  const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items'] : ['ubicacion'];
-  checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
+  if (report) {
+    checkDraftFields(report, ['terminado', 'reposicion'], 'Indica qué datos del cierre estás reportando.');
+    if (Object.hasOwn(report, 'terminado')) validateFinishedReportEvidence(rawText, finished);
+  }
+  const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
+    : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion'] : searchesLots ? ['ubicacion'] : [];
+  if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
-  if (evidence != null || !reportsReplacement) assertDraftEvidence(rawText, evidence);
+  if (hasMaterials && (evidence != null || !reportsReplacement)) assertDraftEvidence(rawText, evidence);
   let items;
   if (reportsReplacement) {
-    if (noReplacements(rawText) || replacementsFinished(rawText)) throw guideError('¿Qué insumo repusiste? No cambié el borrador.');
+    if ((!report && noReplacements(rawText)) || replacementsFinished(rawText)) throw guideError('¿Qué insumo repusiste? No cambié el borrador.');
     if (!Array.isArray(advance.items) || !advance.items.length || advance.items.length > 20) throw guideError('Indica los insumos que acabas de reponer.');
     items = advance.items.map(item => {
       checkDraftFields(item, ['producto', 'cantidad', 'motivo', 'lote', 'ubicacion', 'evidencia'],
         'Indica la evidencia de cada insumo repuesto.');
+      if (noReplacements(item.evidencia)) throw guideError('Identifica solo los insumos que sí repusiste.');
       return structuredMaterialData(rawText, item, item.evidencia);
     });
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
-  const prior = await closeDraftForEdit(input);
+  const existing = report && await pendingCloseDraft(db, userId);
+  const opensDraft = Boolean(report && !existing?.orderId);
+  const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit(input);
+  if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
   try {
     const order = await loadOrder(db, prior.orderId, { lock: true });
     if (order.estado !== 'EN_PROCESO') throw guideError('Solo se puede editar una OP en proceso.');
     const current = await pendingCloseDraft(db, userId, { lock: true });
-    if (!current || current.orderId !== prior.orderId) throw guideError('El borrador de cierre cambió. Revisa la OP antes de continuar.');
-    const draft = structuredClone(current);
+    if ((!opensDraft || current?.orderId) && current?.orderId !== prior.orderId) {
+      throw guideError('El borrador de cierre cambió. Revisa la OP antes de continuar.');
+    }
+    const draft = structuredClone(current?.orderId ? current : { orderId: prior.orderId, conforming: null,
+      waste: null, reason: null, location: null, materials: [], materialsAnswered: false, reviewShown: false });
+    if (finished) {
+      applyFinishedCloseEdit(draft, finished);
+      await validateCloseFields(db, order, draft);
+    }
     if (reportsDamage) {
       const data = structuredMaterialData(rawText, advance, evidence);
       await beginMaterialDamage(db, draft, order, { product: data.producto, quantity: data.cantidad, cause: data.motivo });
@@ -1573,7 +1662,15 @@ async function structuredCloseMaterialIntent(input) {
       } else if (!draft.materialPending && draft.materials.some(item => item.sku && item.cantidad != null && !item.lote)) {
         await startLotChoice(db, draft, order, 'existing', draft.materials.findIndex(item => !item.lote));
       }
-    } else {
+    } else if (decidesReplacement) {
+      await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
+    } else if (reportsNone) {
+      if (draft.materialPending || draft.materials.length || draft.materialQueue?.length || draft.materialChoice) {
+        throw guideError('Ya hay reposiciones anotadas o pendientes. Indica qué partida quieres corregir; no las borré.');
+      }
+      draft.materialsAnswered = true;
+      draft.materialIssue = null;
+    } else if (searchesLots) {
       const item = draft.materialPending;
       if (!item?.sku || item.cantidad == null || item.lote || (item.damageReport && !item.replacementDecision)) {
         throw guideError('Primero indica qué insumo repusiste y cuánto. Solo entonces puedo mostrar sus lotes.');
@@ -1583,15 +1680,42 @@ async function structuredCloseMaterialIntent(input) {
       if (advance.ubicacion != null && !location) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
       await startLotChoice(db, draft, order, 'pending', null, location);
     }
-    draft.reviewShown = reportsReplacement && completeCloseDraft(draft);
+    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
-      ...(mixed ? { materialDraftRecovery: 'material-fields' } : {}), materialIntent: advance.intencion };
+      ...(mixed ? { materialDraftRecovery: 'material-fields' } : {}), materialIntent: advance.intencion,
+      ...(report ? { closeReport: true } : {}) };
   } catch (error) {
     await db.rollback().catch(() => {});
     throw error;
   }
+}
+
+function applyFinishedCloseEdit(draft, edit) {
+  if (Object.hasOwn(edit, 'conformes')) {
+    draft.conforming = structuredQuantity(edit.conformes, 'conformes');
+    draft.conformingClarification = null;
+  }
+  if (Object.hasOwn(edit, 'merma_pt')) {
+    if (draft.wasteClassified !== true) draft.reason = null;
+    draft.waste = structuredQuantity(edit.merma_pt, 'producto terminado no conforme');
+    draft.wasteClassified = true;
+    draft.unclassifiedWaste = null;
+  }
+  if (Object.hasOwn(edit, 'motivo_merma_pt')) {
+    if (!(draft.waste > 0) || draft.wasteClassified !== true) {
+      throw guideError('¿Cuántas unidades de producto terminado no conformes corresponden a esa causa?');
+    }
+    draft.reason = draftFieldText(edit.motivo_merma_pt, 255, 'la causa de la merma');
+  }
+  if (draft.waste === 0) draft.reason = null;
+  if (Object.hasOwn(edit, 'ubicacion_pt')) {
+    if (draft.conforming === 0) throw guideError('El borrador tiene cero conformes. ¿Qué cantidad o partida estás corrigiendo?');
+    draft.location = draftFieldText(edit.ubicacion_pt, 80, 'la ubicación del producto terminado')
+      .toUpperCase().replace(/^([A-Z])\s+(\d+)$/u, '$1$2');
+  }
+  if (draft.conforming === 0) draft.location = null;
 }
 
 async function editCloseDraft(input) {
@@ -1649,29 +1773,7 @@ async function editCloseDraft(input) {
       throw guideError('Cambió el borrador de cierre. Revisa el resumen antes de corregirlo.');
     }
     const draft = structuredClone(current);
-    if (Object.hasOwn(edit, 'conformes')) {
-      draft.conforming = structuredQuantity(edit.conformes, 'conformes');
-      draft.conformingClarification = null;
-    }
-    if (Object.hasOwn(edit, 'merma_pt')) {
-      if (draft.wasteClassified !== true) draft.reason = null;
-      draft.waste = structuredQuantity(edit.merma_pt, 'producto terminado no conforme');
-      draft.wasteClassified = true;
-      draft.unclassifiedWaste = null;
-    }
-    if (Object.hasOwn(edit, 'motivo_merma_pt')) {
-      if (!(draft.waste > 0) || draft.wasteClassified !== true) {
-        throw guideError('¿Cuántas unidades de producto terminado no conformes corresponden a esa causa?');
-      }
-      draft.reason = draftFieldText(edit.motivo_merma_pt, 255, 'la causa de la merma');
-    }
-    if (draft.waste === 0) draft.reason = null;
-    if (Object.hasOwn(edit, 'ubicacion_pt')) {
-      if (draft.conforming === 0) throw guideError('El borrador tiene cero conformes. ¿Qué cantidad o partida estás corrigiendo?');
-      draft.location = draftFieldText(edit.ubicacion_pt, 80, 'la ubicación del producto terminado')
-        .toUpperCase().replace(/^([A-Z])\s+(\d+)$/u, '$1$2');
-    }
-    if (draft.conforming === 0) draft.location = null;
+    applyFinishedCloseEdit(draft, edit);
     await validateCloseFields(db, order, draft);
     if (Object.hasOwn(edit, 'material')) {
       await editCloseMaterial(db, order, draft, edit.material);
@@ -1691,7 +1793,7 @@ async function editCloseDraft(input) {
 
 async function advanceCloseGuide({ db, userId, from, rawText, params = {}, implicitContext = false, requiredDraftOrderId = null }) {
   rawText = closeUtterance(rawText);
-  if (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion')) {
+  if (Object.hasOwn(params, 'reporte_cierre') || (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion'))) {
     return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext });
   }
   if (params.editar_borrador === true) return editCloseDraft({ db, userId, from, rawText, params, implicitContext });

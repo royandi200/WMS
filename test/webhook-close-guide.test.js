@@ -794,6 +794,61 @@ test('si la IA clasifica el daño como REPORTE_MERMA, permanece en el cierre abi
   assert.ok(!writes.some(entry => /INSERT INTO produccion_merma_borradores|INSERT INTO mermas|INSERT INTO stock|UPDATE ordenes_produccion/u.test(entry.sql)));
 });
 
+test('el webhook aplica la decisión de reponer del LLM aun sin lote y conserva la OP abierta', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  lastWorkflowAction = action;
+  closeDraft = JSON.stringify({ orderId: 101, conforming: 3, waste: 0, wasteClassified: true,
+    location: 'C2', materials: [], materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: null,
+    } });
+  writes.length = 0;
+  try {
+    const phrase = 'Sí, las repuse, pero no recuerdo el lote';
+    const res = await invoke(action, phrase, { avance_materiales: { intencion: 'DECIDIR_REPOSICION',
+      evidencia: phrase, confirmacion_reposicion: true } }, phrase, true);
+    assert.equal(res.body.context.close_material_intent, 'DECIDIR_REPOSICION');
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.doesNotMatch(res.body.mensaje, /¿Repusiste|confirmo cierre/u);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.orderId, 101);
+    assert.equal(draft.materialPending.replacementDecision, true);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(draft.reviewShown, false);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
+test('un reporte mixto abre la OP literal y guarda lo declarado sin confirmar el cierre', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  lastWorkflowAction = null;
+  closeDraft = null;
+  writes.length = 0;
+  const finished = 'quedaron dos buenas en C2 y una no conforme por sello roto';
+  const material = 'puse una tapa nueva del lote Q1123-TPBI de A8 por fisura';
+  const phrase = `OP ID 101: ${material}; del terminado ${finished}`;
+  const params = { id_orden: 101, reporte_cierre: {
+    terminado: { conformes: 2, merma_pt: 1, motivo_merma_pt: 'sello roto', ubicacion_pt: 'C2', evidencia: finished },
+    reposicion: { intencion: 'REGISTRAR_REPOSICION', items: [
+      { producto: 'tapa', cantidad: 1, motivo: 'fisura', lote: 'Q1123-TPBI', ubicacion: 'A8', evidencia: material },
+    ] },
+  } };
+  try {
+    const result = await invoke(action, phrase, params, phrase, true);
+    assert.equal(result.body.context.close_report, true);
+    assert.equal(result.body.context.inventory_changed, false);
+    assert.match(result.body.mensaje, /Resumen para confirmar/u);
+    assert.equal(JSON.parse(closeDraft).orderId, 101);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('un borrador antiguo pregunta qué fue la merma y acepta el alias sin repetir OP ID', async () => {
   writes.length = 0;
   closeDraft = JSON.stringify({ orderId: 97, conforming: null, waste: 1, reason: null,
