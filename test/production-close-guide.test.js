@@ -292,6 +292,68 @@ test('la elección ordinal de BBC usa las opciones vigentes y completa solo la r
   assert.equal(db.writes.length, 1);
 });
 
+test('consultar otros lotes de la partida registrada conserva B11 y solo cambia el lote al elegir', async () => {
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'TPGG-2610-A',
+    ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|TPGG-2610-A|B11' };
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló', wasteClassified: true,
+    location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  const replacementOptions = [
+    { lote: 'TAPAS-OCTUBRE', ubicacion: 'B11', disponible: 80 },
+    { lote: line.lote, ubicacion: 'B11', disponible: 120 },
+    { lote: 'TAPAS-L-L-23', ubicacion: 'B11', disponible: 60 },
+    { lote: 'SIN-SALDO', ubicacion: 'B11', disponible: 1 },
+    { lote: 'OTRA-UBICACION', ubicacion: 'B12', disponible: 20 },
+  ];
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft, replacementOptions,
+    stockLocations: { 'TAPAS-L-L-23': 'B11' }, ...extra });
+  const db = makeDb();
+  const phrase = 'El lote que quedó anotado para las tapas no coincide con la etiqueta. ¿Qué otros lotes de esas tapas hay en la B once para que pueda compararlos?';
+  const ask = (connection = db, rawText = phrase, ubicacion = 'B11', extra = {}) => advanceCloseGuide({
+    db: connection, userId: 7, implicitContext: true, rawText, params: { reporte_cierre: { reposicion: {
+      intencion: 'BUSCAR_LOTES', producto: 'tapas', ubicacion, evidencia: rawText, ...extra,
+    } } } });
+  const selection = 'Cotejé la etiqueta y es la segunda opción que me mostraste.';
+  const choose = (connection, rawText = selection, opcion = 2) => advanceCloseGuide({ db: connection, userId: 7,
+    implicitContext: true, rawText, params: { avance_materiales: { intencion: 'ELEGIR_LOTE_REPOSICION', opcion, evidencia: rawText } } });
+  await assert.rejects(ask(db, '¿Qué otros lotes de tapas hay en B12?', 'B12'), /partida está registrada en B11/u);
+  await assert.rejects(ask(db, '¿Qué otros lotes de tapas hay?', 'B11'), /partida está registrada en B11/u);
+  await assert.rejects(ask(db, phrase, 'B11', { cantidad: 3 }), /datos de la reposición/u);
+  await assert.rejects(ask(makeDb({ ...initialDraft, materials: [line, { ...line, lote: 'OTRO' }] })), /más de una reposición/u);
+  await assert.rejects(choose(db), /No hay opciones vigentes/u);
+  assert.equal(db.writes.length, 0);
+
+  const menu = await ask();
+  assert.deepEqual(menu.draft.materials, [line]);
+  assert.equal(menu.draft.reviewShown, false);
+  assert.equal(menu.draft.materialChoice.target, 'existing');
+  assert.deepEqual(menu.draft.materialChoice.options.map(option => option.lote), ['TAPAS-OCTUBRE', 'TAPAS-L-L-23']);
+  assert.match(menu.message, /Lote actual: \*TPGG-2610-A\*[\s\S]+2\. Lote \*TAPAS-L-L-23\*/u);
+  assert.doesNotMatch(menu.message, /OTRA-UBICACION|SIN-SALDO|confirmo cierre/u);
+  assert.equal(menu.params, undefined);
+
+  const invalid = await choose(db, 'opción 3', 3);
+  assert.deepEqual(invalid.draft.materials, [line]);
+  assert.match(invalid.message, /no está en la página mostrada/u);
+  await assert.rejects(choose(db, '¿Cuál es la segunda opción?'), /Cuál opción de lote verificaste/u);
+  const unavailable = makeDb(menu.draft, { invalidLots: ['TAPAS-L-L-23'] });
+  const rejected = await choose(unavailable);
+  assert.deepEqual(rejected.draft.materials, [line]);
+  assert.equal(rejected.draft.materialChoice.sameLocationOnly, true);
+  assert.doesNotMatch(rejected.message, /OTRA-UBICACION/u);
+  const stale = makeDb({ ...menu.draft, materials: [{ ...line, lote: 'OTRO' }] });
+  await assert.rejects(choose(stale), /partida o sus opciones cambiaron/u);
+  assert.equal(stale.writes.length, 0);
+
+  const selected = await choose(db);
+  assert.deepEqual(selected.draft.materials, [{ ...line, lote: 'TAPAS-L-L-23', validatedLotKey: '00001-TPBI|2|TAPAS-L-L-23|B11' }]);
+  assert.equal(selected.draft.materialChoice, null);
+  assert.equal(selected.draft.conforming, 18);
+  assert.equal(selected.draft.waste, 2);
+  assert.equal(selected.draft.location, 'C2');
+  assert.equal(selected.params, undefined);
+  assert.ok(db.writes.every(sql => /INSERT INTO produccion_cierre_borradores/u.test(sql)));
+});
+
 test('la corrección de cantidad por alias conserva el lote de la única partida registrada', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3, lote: 'TPGG-2610-A',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|3|TPGG-2610-A|B11' };

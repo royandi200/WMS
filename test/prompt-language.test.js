@@ -62,6 +62,7 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]+No uses `conteo_conformes`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /el segundo lote que me mostraste[^\n]+"intencion":"ELEGIR_LOTE_REPOSICION","opcion":2[^\n]+lista vigente del borrador/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Cantidad de una reposición con lote ya registrado[^\n]+"intencion":"CORREGIR_CANTIDAD_REPOSICION_REGISTRADA","producto":"tapas","cantidad":2[^\n]+No envíes lote, ubicación, motivo/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /Buscar y elegir otro lote de una partida registrada[^\n]+"intencion":"BUSCAR_LOTES","producto":"tapas","ubicacion":"B11"[^\n]+`ELEGIR_LOTE_REPOSICION`[^\n]+nunca confirma el cierre/u);
   assert.match(contract, /"intencion":"CANTIDAD_REPOSICION_POR_VERIFICAR","producto":"tapas","evidencia":/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });

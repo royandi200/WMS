@@ -351,6 +351,49 @@ test('la elección por audio que llega desde BBC se aplica solo a la lista vigen
   }
 });
 
+test('BBC puede mostrar y elegir otros lotes de una partida sin cambiar la ubicación ni el inventario', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'El lote de las tapas no coincide con la etiqueta. ¿Qué otros lotes de las tapas hay en la A ocho?';
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2,
+    lote: 'LOTE-ACTUAL', ubicacion: 'A8', motivo: 'ruptura', validatedLotKey: '00001-TPBI|2|LOTE-ACTUAL|A8' };
+  const before = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  closeDraft = JSON.stringify(before);
+  closeLotOptions = [{ lote: 'ALTERNATIVA-1', ubicacion: 'A8', disponible: 50 },
+    { lote: 'LOTE-ACTUAL', ubicacion: 'A8', disponible: 100 },
+    { lote: 'ALTERNATIVA-2', ubicacion: 'A8', disponible: 80 },
+    { lote: 'LOTE-A18', ubicacion: 'A18', disponible: 15 }];
+  lastWorkflowAction = action;
+  writes.length = 0;
+  const send = (text, reposicion) => {
+    const params = { reporte_cierre: { reposicion: { ...reposicion, evidencia: text } } };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: text, text, query: text, params });
+    return invoke(action, text, params, text, false, text, { body: { info, kw: 'g0m@s' } });
+  };
+  try {
+    const listed = await send(phrase, { intencion: 'BUSCAR_LOTES', producto: 'tapas', ubicacion: 'A8' });
+    assert.equal(listed.body.ok, true, listed.body.message);
+    assert.equal(listed.body.context.inventory_changed, false);
+    assert.match(listed.body.mensaje, /2\. Lote \*ALTERNATIVA-2\*/u);
+    assert.doesNotMatch(listed.body.mensaje, /LOTE-A18|confirmo cierre/u);
+    assert.deepEqual(JSON.parse(closeDraft).materials, [line]);
+
+    const selected = await send('Cotejé la etiqueta; coincide con la segunda opción.',
+      { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 2 });
+    assert.equal(selected.body.ok, true, selected.body.message);
+    assert.equal(selected.body.context.close_material_intent, 'ELEGIR_LOTE_REPOSICION');
+    assert.equal(selected.body.context.inventory_changed, false);
+    assert.deepEqual(JSON.parse(closeDraft).materials, [{ ...line, lote: 'ALTERNATIVA-2',
+      validatedLotKey: '00001-TPBI|2|ALTERNATIVA-2|A8' }]);
+    assert.equal(JSON.parse(closeDraft).materialChoice, null);
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    closeLotOptions = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('la corrección de tres a dos tapas por alias llega al borrador sin tocar inventario', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'De las tres que te dije, en realidad solo usé dos';
