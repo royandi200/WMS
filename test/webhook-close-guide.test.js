@@ -207,6 +207,52 @@ test('una edición estructurada actualiza el cierre y vuelve a mostrar el resume
   }
 });
 
+test('log 23584: una duda de conteo conserva el borrador y no recalcula las opciones de A18', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'No estoy seguro si salieron ocho o nueve buenas. Déjalo como está hasta que vuelva a contar.';
+  const initial = JSON.stringify({ orderId: 103, conforming: 9, waste: 0, location: 'C1',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: 'C1', damageReport: true, replacementDecision: true,
+    }, materialChoice: { target: 'pending', sku: '00001-TPBI', ubicacion: 'A18',
+      producto: 'TAPA TARRO CUADRADO BLANCO', cantidad: 2, unidad: 'und', page: 0,
+      options: [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' }] } });
+  lastWorkflowAction = action;
+  try {
+    for (const [a, text, params, source] of [
+      [action, phrase, { editar_borrador: true, evidencia: 'No estoy seguro si salieron ocho o nueve buenas.',
+        aclarar: 'conteo_conformes' }, 'BBC_STRUCTURED'],
+      ['MODO_CHARLA', phrase, { texto: '¿Cuántas unidades conformes quedaron finalmente?' }, 'USER_TEXT'],
+      [action, phrase, { editar_borrador: true, evidencia: phrase, avance_cierre: { conformes: 8 } }, 'USER_TEXT'],
+      ['MODO_CHARLA', 'Creo que quedaron 8 buenas, lo reviso.', {}, 'USER_TEXT'],
+      ['MODO_CHARLA', 'Dudo si fueron 8 unidades conformes o 9.', {}, 'USER_TEXT'],
+    ]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const res = await invoke(a, text, params, text, true, text);
+      assert.equal(res.body.ok, true);
+      assert.deepEqual(res.body.context.close_clarification, { field: 'conteo_conformes', source });
+      assert.match(res.body.mensaje, /cuántas unidades del producto terminado quedaron conformes/u);
+      assert.doesNotMatch(res.body.mensaje, /elige lote|confirmo cierre/u);
+      assert.equal(closeDraft, initial);
+      assert.ok(!writes.some(entry => /INSERT INTO produccion_cierre_borradores|FROM stock s JOIN lots l ON BINARY/u.test(entry.sql)));
+    }
+
+    const correction = 'Volví a contar: fueron ocho buenas, no nueve.';
+    const res = await invoke(action, correction, {
+      editar_borrador: true, evidencia: correction, avance_cierre: { conformes: 8 },
+    });
+    assert.equal(res.body.ok, true);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.conforming, 8);
+    assert.deepEqual(draft.materialChoice, JSON.parse(initial).materialChoice);
+    assert.equal(draft.materialPending.lote, null);
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('confirmar una versión anterior del cierre se rechaza antes de mover inventario', async () => {
   const { closeProductionOrder } = require('../api/_lib/production-close');
   const firstReview = { orderId: 101, conforming: 2, waste: 0, location: 'C2',

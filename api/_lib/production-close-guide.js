@@ -166,6 +166,17 @@ function ambiguousConformingQuantity(text) {
   return match ? quantity(match[1]) : null;
 }
 
+function isUncertainConformingCount(text) {
+  const raw = normalize(closeUtterance(text)).replace(/\bno\s+conformes?\b/gu, 'rechazos');
+  const target = '(?:unidades?\\s+)?(?:conformes?|buen[oa]s?)';
+  const alternatives = new RegExp(`\\b${NUMBER}\\s+(?:${target}\\s+[ou]\\s+${NUMBER}|[ou]\\s+${NUMBER}\\s+${target})\\b`, 'u');
+  const hedge = '(?:no (?:se|recuerdo|tengo claro)|no (?:estoy|estamos) segur[oa]s?|tengo dudas?|dudo)';
+  const result = '(?:quedaron|salieron|fueron|eran)';
+  const doubt = new RegExp(`\\b${hedge}\\s+(?:(?:de|sobre|del)\\s+)?(?:si\\s+(?:${result}\\s+)?${NUMBER}\\s+${target}|cuantas?\\s+(?:${result}\\s+)?${target}|(?:el\\s+)?conteo)\\b`, 'u');
+  const estimate = new RegExp(`\\b(?:creo que|puede que|tal vez|quizas?)\\s+${result}\\s+${NUMBER}\\s+${target}\\b`, 'u');
+  return alternatives.test(raw) || doubt.test(raw) || estimate.test(raw);
+}
+
 function noReplacements(text) {
   return /\b(?:no\s+(?:repuse|repusimos|reponi|repusemos)|sin\s+(?:reposicion|material(?:es)?\s+adicional(?:es)?)|ningun(?:a|o)?\s+material\s+repuesto)\b/u.test(normalize(text));
 }
@@ -2035,4 +2046,4 @@ async function advanceCloseGuide({ db, userId, from, rawText, params = {}, impli
 }
 
 module.exports = { advanceCloseGuide, closeFields, closeOrderReference, confirmed,
-  finishDraft, guideSummary, isCloseFollowup, parseMaterialSegments, pendingCloseDraft };
+  finishDraft, guideSummary, isCloseFollowup, isUncertainConformingCount, parseMaterialSegments, pendingCloseDraft };

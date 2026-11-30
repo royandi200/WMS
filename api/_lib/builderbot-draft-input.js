@@ -31,6 +31,7 @@ function clarifyDraft(action, ask) {
     partida: '¿Qué partida de insumo repuesto quieres cambiar? Indica el nombre del insumo o el número de partida.',
     tipo_merma: '¿La merma corresponde al producto terminado no conforme o a un insumo?',
     ubicacion: '¿La nueva ubicación es para el producto terminado conforme o para una partida de insumo?',
+    conteo_conformes: 'Cuando vuelvas a contar, ¿cuántas unidades del producto terminado quedaron conformes? No cambié el borrador ni las opciones de lote.',
   };
   const questions = { ...common, ...byWorkflow };
   if (typeof ask !== 'string' || !Object.hasOwn(questions, ask)) {

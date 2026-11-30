@@ -2,8 +2,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   advanceCloseGuide, closeFields, closeOrderReference, confirmed, guideSummary, isCloseFollowup,
+  isUncertainConformingCount,
 } = require('../api/_lib/production-close-guide');
 const { hasProductionCloseIntent } = require('../api/_lib/production-close-input');
+
+test('distingue un conteo conforme dudoso de una corrección o una duda sobre el insumo', () => {
+  for (const phrase of ['No sé cuántas conformes quedaron', 'Quizá quedaron ocho buenas',
+    'No estoy seguro del conteo', 'Fueron ocho buenas o nueve, lo reviso', 'Salieron 8 o 9 unidades conformes']) {
+    assert.equal(isUncertainConformingCount(phrase), true, phrase);
+  }
+  for (const phrase of ['Fueron ocho buenas, no nueve', 'Quedaron nueve buenas y no sé si repuse dos tapas',
+    'Quedaron nueve buenas y cambié dos o tres tapas', 'No sé si hubo uno o dos no conformes',
+    'Hubo nueve buenas y no recuerdo el lote, ¿qué opciones hay en A18?']) {
+    assert.equal(isUncertainConformingCount(phrase), false, phrase);
+  }
+});
 
 function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   invalidLots = [], stockAvailable = 100, replacementOptions = null, withGomas = false,

@@ -125,7 +125,8 @@ const {
 const { closeProductionOrder } = require('../../_lib/production-close');
 const { closedProductionMessage } = require('../../_lib/production-close-message');
 const { advanceCloseGuide,
-  closeOrderReference, finishDraft: finishCloseDraft, isCloseFollowup, pendingCloseDraft } = require('../../_lib/production-close-guide');
+  closeOrderReference, finishDraft: finishCloseDraft, isCloseFollowup, isUncertainConformingCount,
+  pendingCloseDraft } = require('../../_lib/production-close-guide');
 const { groundedCloseCorrection } = require('../../_lib/production-close-correction');
 const {
   hasProductionCloseIntent,
@@ -1728,6 +1729,26 @@ module.exports = async (req, res) => {
         context: { inventory_changed: false } };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
       return await finalizeHandledResponse(body);
+    }
+
+    const structuredCountQuestion = action === 'CERRAR_ORDEN_PRODUCCION'
+      && params.editar_borrador === true && params.aclarar === 'conteo_conformes';
+    if (['CERRAR_ORDEN_PRODUCCION', 'SOLICITAR_CIERRE_PRODUCCION', 'REPORTE_MERMA', 'UNKNOWN', 'MODO_CHARLA'].includes(action)
+      && hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE)) {
+      const countText = currentUserText(rawBody, {}, { allowParams: false }) || contractUserText;
+      if ((structuredCountQuestion || isUncertainConformingCount(countText)) && (await pendingCloseDraft(db, user.id))?.orderId) {
+        if (structuredCountQuestion) {
+          checkDraftFields(params, ['editar_borrador', 'evidencia', 'aclarar'], 'Resuelve la duda antes de editar el borrador.');
+          assertDraftEvidence(countText, params.evidencia);
+        }
+        // Clarifications never advance the guide or regenerate a pending lot choice.
+        action = 'CERRAR_ORDEN_PRODUCCION';
+        const msg = clarifyDraft(action, 'conteo_conformes');
+        const body = { ok: true, message: msg, mensaje: msg, context: { inventory_changed: false,
+          close_clarification: { field: 'conteo_conformes', source: structuredCountQuestion ? 'BBC_STRUCTURED' : 'USER_TEXT' } } };
+        await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+        return await finalizeHandledResponse(body);
+      }
     }
 
     const handleCloseDraft = async userText => {
