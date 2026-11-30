@@ -1856,7 +1856,7 @@ async function structuredCloseMaterialIntent(input) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
-  if (selectsLot && (report || mixed || input.recoveredEnvelope)) {
+  if (selectsLot && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
   }
   checkDraftFields(params, report ? ['reporte_cierre', 'id_orden'] : mixed
@@ -1891,7 +1891,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !correctsPending && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();

@@ -325,7 +325,13 @@ test('la elección por audio que llega desde BBC se aplica solo a la lista vigen
   lastWorkflowAction = action;
   writes.length = 0;
   try {
-    const params = { avance_materiales: { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 2, evidencia: phrase } };
+    const reposicion = { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 2, evidencia: phrase };
+    const before = closeDraft;
+    const mixed = await invoke(action, phrase, { reporte_cierre: { terminado: { conformes: 3 }, reposicion } });
+    assert.equal(mixed.body.ok, false);
+    assert.match(mixed.body.message, /Elige el lote por separado/u);
+    assert.equal(closeDraft, before);
+    const params = { reporte_cierre: { reposicion } };
     const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
     const res = await invoke(action, phrase, params, phrase, false, phrase, { body: { info, kw: 'g0m@s' } });
     assert.equal(res.body.ok, true, res.body.message);
