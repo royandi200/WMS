@@ -869,10 +869,16 @@ test('audio mixto muestra el lote del insumo pendiente, aun con el formato doble
   closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' },
     { lote: 'Q1123-TPBI', ubicacion: 'A8', disponible: 30 }];
   const legacy = phrase => ({ editar_borrador: true, evidencia: phrase, avance_cierre: ptFields, avance_materiales: lookup });
+  const mixed = (evidencia, ubicacion = 'A18') => ({ reporte_cierre: {
+    terminado: { ...ptFields, evidencia: pt }, reposicion: { ...lookup, evidencia, ubicacion },
+  } });
   const audio = `${pt} ${material}`;
+  const spaced = material.replace('de A18', 'a 18');
   try {
     for (const [phrase, params, recovered] of [
-      [audio, { reporte_cierre: { terminado: { ...ptFields, evidencia: pt }, reposicion: lookup } }, false],
+      [audio, mixed(material), false],
+      [`${pt} ${spaced}`, mixed(spaced), false],
+      [`${pt} ${spaced}`, mixed(spaced, 'A 18'), false],
       [audio, legacy(audio), true],
       [`${material} ${pt}`, legacy(`${material} ${pt}`), true],
     ]) {
@@ -904,6 +910,29 @@ test('audio mixto muestra el lote del insumo pendiente, aun con el formato doble
       assert.equal(rejected.body.ok, false);
       assert.equal(closeDraft, initial);
     }
+    for (const ambiguous of ['de 18', 'de A 180', 'a 18 pesos', 'a 18:30', 'a 18,5 gramos',
+      'de 8 a 18', 'de A 18 o de B 18']) {
+      writes.length = 0;
+      closeDraft = initial;
+      const clause = material.replace('de A18', ambiguous);
+      const phrase = `${pt} ${clause}`;
+      const rejected = await invoke(action, phrase, mixed(clause), phrase, true, phrase);
+      assert.equal(rejected.body.ok, false, ambiguous);
+      assert.match(rejected.body.message, /ubicación real/u, ambiguous);
+      assert.equal(closeDraft, initial);
+      assert.ok(!writes.some(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql)));
+    }
+
+    closeDraft = initial;
+    const spacedFinished = pt.replace('C1', 'C 1');
+    const phrase = `${spacedFinished} ${spaced}`;
+    const strict = mixed(spaced);
+    strict.reporte_cierre.terminado.evidencia = spacedFinished;
+    const rejected = await invoke(action, phrase, strict, phrase, true, phrase);
+    assert.equal(rejected.body.ok, false);
+    assert.match(rejected.body.message, /ubicación del terminado/u);
+    assert.equal(closeDraft, initial);
+
     closeDraft = null;
     const explicit = `OP ID 103: ${audio}`;
     const missing = await invoke(action, explicit, { ...legacy(explicit), id_orden: 103 }, explicit, true, explicit);

@@ -508,6 +508,23 @@ function groundedLocationHint(text, value) {
   return mentioned.includes(normalize(code)) ? code.toUpperCase() : null;
 }
 
+function groundedLookupLocation(evidence, value) {
+  const exact = groundedLocationHint(evidence, value);
+  if (exact) return exact;
+  const code = normalize(value).replace(/^([a-z])\s+(\d+)$/u, '$1$2');
+  if (!/^[a-z]\d+$/u.test(code)) return null;
+  const text = normalize(evidence);
+  // Voice may insert a space inside a rack code. Keep this inference read-only.
+  const quantitySuffix = /^(?:[.,:/]\s*\d|\s*%|\s+(?:pesos?|dolares?|cop|usd|horas?|minutos?|segundos?|unidades?|u|unds?|uds?|g|gr|kg|gramos?|kilos?|litros?|ml|cm|metros?)\b)/u;
+  const spacedCodes = [...text.matchAll(/(?<![a-z0-9_-])([a-z])\s+(\d+)(?![a-z0-9_-])/gu)]
+    .filter(match => !quantitySuffix.test(text.slice(match.index + match[0].length))
+      && !/\b(?:de|entre)\s+\d+\s+$/u.test(text.slice(0, match.index)))
+    .map(([, letter, number]) => letter + number);
+  const compactCodes = text.match(/(?<![a-z0-9_-])[a-z]\d+(?![a-z0-9_-])/gu) || [];
+  const candidates = new Set([...spacedCodes, ...compactCodes]);
+  return candidates.size === 1 && candidates.has(code) ? code.toUpperCase() : null;
+}
+
 async function orderMaterials(db, orderId) {
   const [rows] = await db.execute(
     `SELECT pm.producto_id, pm.unidad, p.siigo_code AS sku, p.nombre
@@ -1699,7 +1716,7 @@ async function structuredCloseMaterialIntent(input) {
         throw guideError('Primero indica qué insumo repusiste y cuánto. Solo entonces puedo mostrar sus lotes.');
       }
       const location = advance.ubicacion == null ? (draft.materialChoice?.ubicacion || item.ubicacion || undefined)
-        : groundedLocationHint(evidence, advance.ubicacion);
+        : groundedLookupLocation(evidence, advance.ubicacion);
       if (advance.ubicacion != null && !location) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
       await startLotChoice(db, draft, order, 'pending', null, location);
     }
