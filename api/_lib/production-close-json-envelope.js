@@ -28,9 +28,10 @@ function recoverCloseDraftReport(candidate, rawBody) {
   const params = info?.params;
   const report = params?.reporte_cierre;
   const material = report?.reposicion ?? params?.avance_materiales;
-  const discardsOrigin = material?.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
+  // A repaired standalone lookup may only invalidate an explicitly denied active origin.
+  const permitsNoFinished = ['DESCARTAR_ORIGEN_REPOSICION', 'BUSCAR_LOTES'].includes(material?.intencion);
   if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !params
-    || (!discardsOrigin && (!report?.terminado || !RECOVERABLE_REPLACEMENT_INTENTS.has(material?.intencion)))
+    || (!permitsNoFinished && (!report?.terminado || !RECOVERABLE_REPLACEMENT_INTENTS.has(material?.intencion)))
     || Object.keys(info).some(key => !['kw', '@ction', 'priority', 'body', 'text', 'query', 'params'].includes(key))
     || Object.keys(params).some(key => !['id_orden', report ? 'reporte_cierre' : 'avance_materiales'].includes(key))
     || (report && Object.keys(report).some(key => !['terminado', 'reposicion'].includes(key)))) return null;

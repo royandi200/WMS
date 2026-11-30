@@ -1753,7 +1753,8 @@ module.exports = async (req, res) => {
 
     const handleCloseDraft = async (userText, recoveredAction = null) => {
       const result = await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
-        implicitContext: await lastProcessedWorkflowAction(db, from) === action });
+        implicitContext: await lastProcessedWorkflowAction(db, from) === action,
+        recoveredEnvelope: envelope.closeJson === 'trailing-brace' });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const context = { inventory_changed: false,
         ...(result.closeReport ? { close_report: true } : {}),

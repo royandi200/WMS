@@ -446,7 +446,7 @@ test('una corrección conjunta de una partida numerada conserva su lote y su con
   }
 });
 
-test('log 23608: descartar A8 invalida sus opciones sin adivinar origen ni lote', async () => {
+test('logs 23608 y 23610: descartar A8 invalida sus opciones aunque BBC envíe BUSCAR_LOTES', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'Corrijo lo de las dos tapas: no las saqué de A8';
   const phrase = `${evidence}. No recuerdo de dónde las saqué ni cuál era el lote. Tengo que verificarlo.`;
@@ -465,7 +465,25 @@ test('log 23608: descartar A8 invalida sus opciones sin adivinar origen ni lote'
   lastWorkflowAction = action;
   closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' }];
   try {
-    for (const data of [lookup, { ...lookup, ubicacion: 'A8' }, { ...discard, ubicacion_descartada: 'C1' }]) {
+    const positive = 'Las tapas salieron de A18, no de A8. Muéstrame los lotes.';
+    closeDraft = initial;
+    const other = await invoke(action, positive, { avance_materiales: { ...lookup, ubicacion: 'A18', evidencia: positive } });
+    assert.equal(other.body.ok, true, other.body.message);
+    assert.match(other.body.mensaje, /132467CA/u);
+    assert.equal(JSON.parse(closeDraft).materialPending.discardedOrigin, undefined);
+
+    const noDenial = 'No recuerdo si fue A8, muéstrame las opciones';
+    const repairWithoutDiscard = JSON.stringify({ kw: 'g0m@s', '@ction': action,
+      body: noDenial, text: noDenial, query: noDenial,
+      params: { reporte_cierre: { reposicion: { ...lookup, evidencia: noDenial } } } }) + '}';
+    closeDraft = initial;
+    writes.length = 0;
+    const noRepair = await invoke(action, noDenial, {}, noDenial, true, noDenial, { body: { info: repairWithoutDiscard } });
+    assert.equal(noRepair.body.ok, false);
+    assert.equal(closeDraft, initial);
+    assert.equal(stockRead(), false);
+
+    for (const data of [{ ...lookup, ubicacion: 'C1' }, { ...discard, ubicacion_descartada: 'C1' }]) {
       closeDraft = initial;
       writes.length = 0;
       const blocked = await invoke(action, phrase, { avance_materiales: data });
@@ -473,10 +491,14 @@ test('log 23608: descartar A8 invalida sus opciones sin adivinar origen ni lote'
       assert.equal(closeDraft, initial);
       assert.equal(stockRead(), false);
     }
-    for (const [params, repaired] of [
-      [{ avance_materiales: discard }, false],
-      [{ avance_materiales: discard }, true],
-      [{ reporte_cierre: { reposicion: discard } }, true],
+    for (const [params, repaired, recovered] of [
+      [{ avance_materiales: discard }, false, false],
+      [{ avance_materiales: discard }, true, false],
+      [{ reporte_cierre: { reposicion: discard } }, true, false],
+      [{ avance_materiales: lookup }, false, true],
+      [{ avance_materiales: { ...lookup, ubicacion: 'A8' } }, false, true],
+      [{ reporte_cierre: { reposicion: lookup } }, false, true],
+      [{ reporte_cierre: { reposicion: lookup } }, true, true],
     ]) {
       closeDraft = initial;
       writes.length = 0;
@@ -485,6 +507,7 @@ test('log 23608: descartar A8 invalida sus opciones sin adivinar origen ni lote'
       assert.equal(res.body.ok, true, res.body.message);
       assert.equal(res.body.context.close_material_intent, discard.intencion);
       assert.equal(res.body.context.close_json_recovery, repaired ? 'trailing-brace' : undefined);
+      assert.equal(res.body.context.close_material_recovery, recovered ? 'negated-lot-origin' : undefined);
       assert.match(res.body.mensaje, /Descarté \*A8\*[\s\S]*Verifica de dónde/u);
       assert.doesNotMatch(res.body.mensaje, /Q1123-TPBI|opción 1|confirmo cierre/u);
       assert.deepEqual(JSON.parse(closeDraft), { ...previous, materialChoice: null,
