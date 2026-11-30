@@ -179,7 +179,7 @@ const { advanceGuidedReception, hasPendingSkuReview, hasSelectedGuidedSku,
 
 // BB Cloud API token y Bot ID
 const { recoverReceptionPreview } = require('../../_lib/reception-json-envelope');
-const { declaresCloseReport, recoverCloseLotLookup } = require('../../_lib/production-close-json-envelope');
+const { declaresCloseReport, recoverCloseDraftReport } = require('../../_lib/production-close-json-envelope');
 const { receptionPartidas } = require('../../_lib/reception-partidas');
 const {
   preparationIntentFromText,
@@ -242,7 +242,7 @@ function parseBuilderBotInfo(rawBody, envelope) {
         if (parsed && typeof parsed === 'object') return parsed;
       } catch {
         if (envelope && declaresCloseReport(candidate)) {
-          const recovered = recoverCloseLotLookup(candidate, rawBody);
+          const recovered = recoverCloseDraftReport(candidate, rawBody);
           envelope.closeJson = recovered ? 'trailing-brace' : 'rejected';
           return recovered || {};
         }

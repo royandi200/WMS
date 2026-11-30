@@ -17,7 +17,9 @@ function countProperties(value) {
   return total;
 }
 
-function recoverCloseLotLookup(candidate, rawBody) {
+const RECOVERABLE_REPLACEMENT_INTENTS = new Set(['BUSCAR_LOTES', 'CORREGIR_REPOSICION_PENDIENTE']);
+
+function recoverCloseDraftReport(candidate, rawBody) {
   const text = candidate.trim();
   if (text.length > 32000 || !text.endsWith('}}')) return null;
 
@@ -25,8 +27,10 @@ function recoverCloseLotLookup(candidate, rawBody) {
   try { info = JSON.parse(text.slice(0, -1)); } catch { return null; }
   const report = info?.params?.reporte_cierre;
   if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !report?.terminado
-    || report?.reposicion?.intencion !== 'BUSCAR_LOTES'
-    || Object.keys(info).some(key => !['kw', '@ction', 'priority', 'body', 'text', 'query', 'params'].includes(key))) return null;
+    || !RECOVERABLE_REPLACEMENT_INTENTS.has(report?.reposicion?.intencion)
+    || Object.keys(info).some(key => !['kw', '@ction', 'priority', 'body', 'text', 'query', 'params'].includes(key))
+    || Object.keys(info.params).some(key => !['id_orden', 'reporte_cierre'].includes(key))
+    || Object.keys(report).some(key => !['terminado', 'reposicion'].includes(key))) return null;
   // JSON.parse silently keeps the last copy of a duplicate key.
   const suppliedProperties = [...text.matchAll(/"(?:[^"\\]|\\.)*"\s*(:)?/gu)].filter(match => match[1]).length;
   if (suppliedProperties !== countProperties(info)) return null;
@@ -47,4 +51,4 @@ function recoverCloseLotLookup(candidate, rawBody) {
   return info;
 }
 
-module.exports = { declaresCloseReport, recoverCloseLotLookup };
+module.exports = { declaresCloseReport, recoverCloseDraftReport };

@@ -359,6 +359,40 @@ test('log 23596: corregir una reposición sin partida cambia la cantidad y conse
     assert.equal(wrong.body.ok, false);
     assert.equal(closeDraft, corrected);
 
+    // Log 23602: same report with one extra closing brace and independent transport text.
+    const pack = (params, text = combined) => JSON.stringify({ kw: 'g0m@s', '@ction': action,
+      priority: 'alta', body: text, text, query: text, params });
+    const envelope = pack({ reporte_cierre: report });
+    const send = (info, text = combined) => invoke('MODO_CHARLA', text, {}, ` ${text}`, false, text, {
+      headers: { 'x-builderbot-secret': undefined }, body: { info, kw: 'g0m@s' },
+    });
+    writes.length = 0;
+    const repaired = await send(`${envelope}}`);
+    assert.equal(repaired.body.ok, true, repaired.body.message);
+    assert.equal(repaired.body.context.close_json_recovery, 'trailing-brace');
+    assert.equal(repaired.body.context.inventory_changed, false);
+    assert.doesNotMatch(repaired.body.mensaje, /confirmo cierre/u);
+    assert.deepEqual(JSON.parse(closeDraft), { ...previous, reason: 'empaque deformado' });
+    assert.equal(inventoryWritten(), false);
+
+    const overlap = { ...report, reposicion: { ...report.reposicion, evidencia: combined } };
+    for (const [payload, text] of [
+      [`${envelope}}}`, combined],
+      [`${envelope.replace('"cantidad":2', '"cantidad":1,"cantidad":2')}}`, combined],
+      [`${pack({ reporte_cierre: overlap })}}`, combined],
+      [`${pack({ reporte_cierre: report, confirmar_cierre: true })}}`, combined],
+      [`${pack({ reporte_cierre: report })}}`, 'Confirmo cierre OP ID 103'],
+      [`${pack({ reporte_cierre: { ...report, reposicion: { ...report.reposicion, cantidad: 1 } } })}}`, combined],
+    ]) {
+      closeDraft = corrected;
+      writes.length = 0;
+      const blocked = await send(payload, text);
+      assert.equal(blocked.body.ok, false);
+      assert.equal(closeDraft, corrected);
+      assert.ok(!writes.some(entry => /INSERT INTO produccion_cierre_borradores/u.test(entry.sql)));
+      assert.equal(inventoryWritten(), false);
+    }
+
     const uncertain = 'No sé si repuse una o dos tapas';
     for (const [text, bad] of [
       [phrase, { avance_materiales: { ...advance, cantidad: 2 } }],
