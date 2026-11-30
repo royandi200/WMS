@@ -1616,6 +1616,37 @@ async function decideDamagedMaterialReplacement(db, draft, order, advance, evide
   }
 }
 
+async function correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence) {
+  const pending = draft.materialPending;
+  if (!pending?.sku || pending.cantidad == null || pending.lote || (pending.damageReport && !pending.replacementDecision)) {
+    throw guideError('No hay una reposición pendiente de lote para corregir. No cambié el borrador.');
+  }
+  const data = structuredMaterialData(rawText, advance, evidence);
+  const literal = normalize(evidence);
+  const stated = new Set([...literal.matchAll(new RegExp(`(?<![a-z0-9_-])${NUMBER}(?![a-z0-9_-])`, 'gu'))]
+    .filter(match => !/\bno[\s:,]+$/u.test(literal.slice(0, match.index)))
+    .map(match => quantity(match[1])));
+  const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(pending.unidad));
+  if (stated.size !== 1 || !stated.has(data.cantidad) || data.cantidad > 999999999
+    || (!grams && !Number.isSafeInteger(data.cantidad))) {
+    throw guideError(`¿Cuál es la nueva cantidad de la reposición en ${pending.unidad || 'und'}? No cambié el borrador.`);
+  }
+
+  const materials = await orderMaterials(db, order.id);
+  const product = await resolveProductReference(db, data.producto, {
+    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
+  });
+  if (product.siigo_code !== pending.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
+  if ([...(draft.materials || []), ...(draft.materialQueue || [])].some(item => item.sku === pending.sku)) {
+    throw guideError('Hay más de una reposición de ese insumo. Indica cuál quieres corregir; no cambié el borrador.');
+  }
+
+  const choice = draft.materialChoice;
+  const location = choice?.target === 'pending' && choice.sku === pending.sku ? choice.ubicacion : undefined;
+  pending.cantidad = data.cantidad;
+  await startLotChoice(db, draft, order, 'pending', null, location);
+}
+
 function normalizeMixedLotLookup(rawText, params) {
   const lookup = params.avance_materiales;
   if (params.editar_borrador !== true || !Object.hasOwn(params, 'avance_cierre')
@@ -1647,10 +1678,11 @@ async function structuredCloseMaterialIntent(input) {
   const reportsDamage = advance.intencion === 'REPORTAR_DANO';
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
+  const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
   const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
@@ -1662,7 +1694,8 @@ async function structuredCloseMaterialIntent(input) {
     if (Object.hasOwn(report, 'terminado')) validateFinishedReportEvidence(rawText, finished);
   }
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
-    : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion'] : searchesLots ? ['ubicacion'] : [];
+    : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
+      : correctsPending ? ['producto', 'cantidad'] : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
@@ -1680,7 +1713,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
@@ -1715,6 +1748,8 @@ async function structuredCloseMaterialIntent(input) {
       }
     } else if (decidesReplacement) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
+    } else if (correctsPending) {
+      await correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (reportsNone) {
       if (draft.materialPending || draft.materials.length || draft.materialQueue?.length || draft.materialChoice) {
         throw guideError('Ya hay reposiciones anotadas o pendientes. Indica qué partida quieres corregir; no las borré.');

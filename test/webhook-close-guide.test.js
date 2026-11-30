@@ -307,6 +307,63 @@ test('log 23586: BUSCAR_LOTES mal enrutado solo muestra opciones de la reposici�
   }
 });
 
+test('log 23596: corregir una reposición sin partida cambia la cantidad y conserva el filtro A18', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'al final cambié una sola tapa, no dos';
+  const phrase = `Me equivoqué con la reposición: ${evidence}. El lote sigue pendiente.`;
+  const advance = { intencion: 'CORREGIR_REPOSICION_PENDIENTE', producto: 'tapa', cantidad: 1, evidencia: evidence };
+  const pending = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und',
+    cantidad: 2, motivo: 'ruptura', lote: null, ubicacion: 'C1', damageReport: true, replacementDecision: true };
+  const option = { lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' };
+  const previous = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true, reason: 'sellado defectuoso',
+    location: 'C2', materials: [], materialsAnswered: false, reviewShown: false, materialPending: pending,
+    materialChoice: { target: 'pending', index: null, sku: pending.sku, producto: pending.producto,
+      cantidad: 2, unidad: 'und', ubicacion: 'A18', page: 0, allowRetain: false, options: [option] } };
+  const initial = JSON.stringify(previous);
+  const inventoryWritten = () => writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql));
+  lastWorkflowAction = action;
+  closeLotOptions = [option, { lote: 'Q1123-TPBI', ubicacion: 'A8', disponible: 30 }];
+  try {
+    closeDraft = initial;
+    writes.length = 0;
+    const res = await invoke(action, phrase, { avance_materiales: advance }, phrase, true);
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, advance.intencion);
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.match(res.body.mensaje, /Reposición: 1 und[\s\S]*132467CA/u);
+    assert.doesNotMatch(res.body.mensaje, /Q1123-TPBI|confirmo cierre/u);
+    assert.deepEqual(JSON.parse(closeDraft), { ...previous, materialPending: { ...pending, cantidad: 1 },
+      materialChoice: { ...previous.materialChoice, cantidad: 1 } });
+    assert.deepEqual(writes.find(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql))?.params.slice(1), [1, 1, 'A18', 'A18']);
+    assert.equal(inventoryWritten(), false);
+
+    const uncertain = 'No sé si repuse una o dos tapas';
+    for (const [text, bad] of [
+      [phrase, { avance_materiales: { ...advance, cantidad: 2 } }],
+      [uncertain, { avance_materiales: { ...advance, producto: 'tapas', evidencia: uncertain } }],
+      [phrase, { avance_materiales: { ...advance, partida: 1 } }],
+      [phrase, { avance_materiales: { ...advance, lote: option.lote } }],
+      [phrase, { editar_borrador: true, evidencia: evidence, avance_cierre: { material: { partida: 1, cantidad: 1 } } }],
+    ]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const blocked = await invoke(action, text, bad);
+      assert.equal(blocked.body.ok, false);
+      assert.equal(closeDraft, initial);
+      assert.equal(inventoryWritten(), false);
+    }
+    const none = JSON.stringify({ ...previous, materialPending: null, materialChoice: null });
+    closeDraft = none;
+    const noPending = await invoke(action, phrase, { avance_materiales: advance });
+    assert.equal(noPending.body.ok, false);
+    assert.equal(closeDraft, none);
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
+    closeDraft = null;
+  }
+});
+
 test('confirmar una versión anterior del cierre se rechaza antes de mover inventario', async () => {
   const { closeProductionOrder } = require('../api/_lib/production-close');
   const firstReview = { orderId: 101, conforming: 2, waste: 0, location: 'C2',

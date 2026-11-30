@@ -53,5 +53,7 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(contract, /"intencion":"BUSCAR_LOTES"[^\n]*nunca selecciona un lote/u);
   assert.match(contract, /"@ction":"CERRAR_ORDEN_PRODUCCION"[^\n]*"intencion":"BUSCAR_LOTES"/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Nunca pongas `BUSCAR_LOTES` en `@ction`/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /CORREGIR_REPOSICION_PENDIENTE[^\n]*No uses `partida`/u);
+  assert.match(contract, /"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapa","cantidad":1/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });
