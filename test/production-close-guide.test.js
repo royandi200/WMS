@@ -393,6 +393,50 @@ test('la corrección de motivo aplica solo la causa afirmada que envía BBC', as
   assert.equal(variant.draft.materials[0].motivo, 'rebabas en el borde');
 });
 
+test('un solo reporte corrige conformes y cantidad de una partida registrada con evidencias separadas', async () => {
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'tapas-l-l-23',
+    ubicacion: 'B11', motivo: 'la rosca venía deformada', validatedLotKey: '00001-TPBI|2|tapas-l-l-23|B11' };
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló',
+    wasteClassified: true, location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft,
+    stockLocations: { 'TAPAS-L-L-23': 'B11' }, ...extra });
+  const finished = { conformes: 17, evidencia: 'los tarros que quedaron bien fueron diecisiete, no dieciocho' };
+  const material = { intencion: 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA', producto: 'tapa', cantidad: 1,
+    evidencia: 'para reponer al final usé una sola tapa' };
+  const rawText = `Hice otro conteo: ${finished.evidencia}. Y ${material.evidencia}. Lo demás queda como está.`;
+  const db = makeDb();
+  const send = ({ connection = db, text = rawText, terminado = finished, reposicion = material, recoveredEnvelope = false } = {}) =>
+    advanceCloseGuide({ db: connection, userId: 7, implicitContext: true, rawText: text, recoveredEnvelope,
+      params: { reporte_cierre: { terminado, reposicion } } });
+  await assert.rejects(send({ terminado: { ...finished, conformes: 18 } }), /cuántas unidades conformes/u);
+  await assert.rejects(send({ terminado: { ...finished, evidencia: rawText } }), /Separa la evidencia/u);
+  await assert.rejects(send({ reposicion: { ...material, lote: 'OTRO', ubicacion: 'B12' } }), /datos de la reposición/u);
+  await assert.rejects(send({ reposicion: { ...material, intencion: 'CORREGIR_REPOSICION_PENDIENTE' } }), /No hay una reposición pendiente/u);
+  const negatedText = `${finished.evidencia}. No usé una sola tapa.`;
+  await assert.rejects(send({ text: negatedText, terminado: { ...finished, evidencia: `${finished.evidencia}. No usé` },
+    reposicion: { ...material, evidencia: 'una sola tapa' } }), /cantidad nueva/u);
+  const multiple = makeDb({ ...initialDraft, materials: [line, { ...line, lote: 'OTRO' }] });
+  await assert.rejects(send({ connection: multiple }), /más de una reposición/u);
+  assert.equal(multiple.writes.length, 0);
+  const unavailable = makeDb(initialDraft, { invalidLots: [line.lote] });
+  await assert.rejects(send({ connection: unavailable }), /Conservé la cantidad, el lote y la ubicación/u);
+  assert.equal(unavailable.writes.length, 0);
+  assert.equal(db.writes.length, 0);
+
+  for (const { text, recoveredEnvelope } of [{ text: rawText },
+    { text: `Primero, ${material.evidencia}. En cuanto al terminado, ${finished.evidencia}.`, recoveredEnvelope: true }]) {
+    const connection = makeDb();
+    const result = await send({ connection, text, recoveredEnvelope });
+    assert.equal(result.materialIntent, material.intencion);
+    assert.equal(result.materialDraftRecovery, undefined);
+    assert.deepEqual(result.draft, { ...initialDraft, conforming: 17,
+      conformingClarification: null, materials: [{ ...line, cantidad: 1, validatedLotKey: '00001-TPBI|1|tapas-l-l-23|B11' }] });
+    assert.equal(result.params, undefined);
+    assert.equal(connection.writes.length, 1);
+    assert.match(connection.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+  }
+});
+
 test('la corrección de cantidad por alias conserva el lote de la única partida registrada', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3, lote: 'TPGG-2610-A',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|3|TPGG-2610-A|B11' };

@@ -452,6 +452,48 @@ test('la corrección de tres a dos tapas por alias llega al borrador sin tocar i
   }
 });
 
+test('BBC envía juntos los dos conteos de una partida registrada, aun con una única llave sobrante', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const finished = { conformes: 9, evidencia: 'los tarros que quedaron bien fueron nueve, no ocho' };
+  const material = { intencion: 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA', producto: 'tapa', cantidad: 1,
+    evidencia: 'para reponer al final usé una sola tapa' };
+  const phrase = `Hice otro conteo: ${finished.evidencia}. Y ${material.evidencia}. Lo demás queda como está.`;
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2,
+    lote: 'LOTE-TAPAS', ubicacion: 'A8', motivo: 'ruptura', validatedLotKey: '00001-TPBI|2|LOTE-TAPAS|A8' };
+  const before = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  const payload = params => JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+  const send = info => invoke(action, phrase, {}, phrase, false, 'Otro audio anterior con seis conformes.', { body: { info, kw: 'g0m@s' } });
+  lastWorkflowAction = action;
+  try {
+    const report = { terminado: finished, reposicion: material };
+    closeDraft = JSON.stringify(before);
+    writes.length = 0;
+    const prohibited = await send(`${payload({ reporte_cierre: report, confirmar_cierre: true })}}`);
+    assert.equal(prohibited.body.ok, false);
+    assert.deepEqual(JSON.parse(closeDraft), before);
+    assert.equal(writes.some(entry => /INSERT INTO produccion_cierre_borradores/u.test(entry.sql)), false);
+
+    for (const extra of ['', '}']) {
+      closeDraft = JSON.stringify(before);
+      writes.length = 0;
+      const res = await send(payload({ reporte_cierre: report }) + extra);
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_material_intent, material.intencion);
+      assert.equal(res.body.context.close_json_recovery, extra ? 'trailing-brace' : undefined);
+      assert.equal(res.body.context.close_material_recovery, undefined);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.deepEqual(JSON.parse(closeDraft), { ...before, conforming: 9, conformingClarification: null,
+        materials: [{ ...line, cantidad: 1, validatedLotKey: '00001-TPBI|1|LOTE-TAPAS|A8' }] });
+      assert.equal(writes.filter(entry => /INSERT INTO produccion_cierre_borradores/u.test(entry.sql)).length, 1);
+      assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+    }
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('log 23596: corregir una reposición sin partida cambia la cantidad y conserva el filtro A18', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'al final cambié una sola tapa, no dos';

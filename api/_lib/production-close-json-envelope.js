@@ -1,4 +1,5 @@
 const { currentUserText } = require('./builderbot-user-text');
+const { draftEvidenceSpans } = require('./builderbot-draft-input');
 
 function declaresCloseReport(candidate) {
   return /(?<!\\)"(?:@ction|action)"\s*:\s*"(?:CERRAR_ORDEN_PRODUCCION|SOLICITAR_CIERRE_PRODUCCION|BUSCAR_LOTES)"|(?<!\\)"reporte_cierre"\s*:/u.test(candidate);
@@ -17,7 +18,7 @@ function countProperties(value) {
   return total;
 }
 
-const RECOVERABLE_REPLACEMENT_INTENTS = new Set(['BUSCAR_LOTES', 'CORREGIR_REPOSICION_PENDIENTE']);
+const RECOVERABLE_REPLACEMENT_INTENTS = new Set(['BUSCAR_LOTES', 'CORREGIR_REPOSICION_PENDIENTE', 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA']);
 
 function recoverCloseDraftReport(candidate, rawBody) {
   const text = candidate.trim();
@@ -44,15 +45,8 @@ function recoverCloseDraftReport(candidate, rawBody) {
   if (!utterance || !['body', 'text', 'query'].every(key =>
     typeof info[key] === 'string' && info[key].trim() === utterance)) return null;
 
-  const original = utterance.normalize('NFC');
-  const spans = (report?.terminado ? [report.terminado, material] : [material]).map(part => {
-    const literal = typeof part.evidencia === 'string' && part.evidencia.trim().normalize('NFC');
-    const start = literal ? original.indexOf(literal) : -1;
-    return start >= 0 && start === original.lastIndexOf(literal) ? [start, start + literal.length] : null;
-  });
-  if (spans.some(span => !span)) return null;
-  const [left, right] = spans;
-  if (right && left[1] > right[0] && right[1] > left[0]) return null;
+  const fragments = report?.terminado ? [report.terminado.evidencia, material?.evidencia] : [material?.evidencia];
+  if (!draftEvidenceSpans(utterance.normalize('NFC'), fragments)) return null;
 
   return info;
 }

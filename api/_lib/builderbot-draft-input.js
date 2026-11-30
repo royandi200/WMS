@@ -10,6 +10,17 @@ function assertDraftEvidence(rawText, evidence) {
   }
 }
 
+function draftEvidenceSpans(text, fragments) {
+  const spans = fragments.map(value => {
+    const literal = typeof value === 'string' && value.trim().normalize('NFC');
+    const start = literal ? text.indexOf(literal) : -1;
+    return start >= 0 && start === text.lastIndexOf(literal) ? [start, start + literal.length] : null;
+  });
+  if (spans.some(span => !span)) return null;
+  const [left, right] = spans;
+  return right && left[1] > right[0] && right[1] > left[0] ? null : spans;
+}
+
 function checkDraftFields(value, allowed, message) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || !Object.keys(value).length || Object.keys(value).some(key => !allowed.includes(key))) {
@@ -40,4 +51,4 @@ function clarifyDraft(action, ask) {
   return questions[ask];
 }
 
-module.exports = { assertDraftEvidence, checkDraftFields, clarifyDraft, draftInputError };
+module.exports = { assertDraftEvidence, draftEvidenceSpans, checkDraftFields, clarifyDraft, draftInputError };

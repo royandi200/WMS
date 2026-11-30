@@ -2,7 +2,7 @@ const { explicitReferences, referenceKey } = require('./production-order-referen
 const { recentOrderContext } = require('./production-waste-guide');
 const { resolveProductReference } = require('./product-references');
 const { groundedCloseCorrection } = require('./production-close-correction');
-const { assertDraftEvidence, checkDraftFields } = require('./builderbot-draft-input');
+const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields } = require('./builderbot-draft-input');
 
 const NUMBER_WORDS = Object.freeze({ cero: 0, ninguna: 0, ninguno: 0,
   una: 1, un: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
@@ -1771,27 +1771,40 @@ async function correctPendingReplacementQuantity(db, draft, order, rawText, adva
   await startLotChoice(db, draft, order, 'pending', null, location);
 }
 
-function spokenReplacementCounts(text) {
+function spokenCorrectionCounts(text) {
   return [...text.matchAll(new RegExp(`(?<![a-z0-9_-])${NUMBER}(?![a-z0-9_-])`, 'gu'))]
     .filter(match => !/\b(?:no|ni)\s+(?:(?:son|eran|fueron|use|repuse)\s+)?$/u.test(text.slice(0, match.index)))
     .map(match => ({ amount: quantity(match[1]), unit: /^\s+(g|gr|gramos?|kg|kilos?|und|uds?|unidades?)\b/u
       .exec(text.slice(match.index + match[0].length))?.[1] }));
 }
 
-function groundedRegisteredReplacementQuantity(rawText, evidence, amount, line) {
+function groundedCorrectionQuantity(rawText, evidence, amount, line) {
   const raw = normalize(rawText);
   if (/[?¿]/u.test(raw) || hasUncertainReplacementQuantity(raw)
     || /\b(?:creo que|tal vez|quizas?|puede que|aproximadamente|no se si|no estoy segur[oa]|no recuerdo cuantas?)\b/u.test(raw)) return false;
-  const stated = spokenReplacementCounts(raw);
+  const stated = spokenCorrectionCounts(raw);
   const contrast = /\b(?:pero|en realidad|al final|ahora|lo correcto es)\b|\bde\s+\d+(?:[.,]\d+)?\s+a\s+/gu;
-  const decisive = [...raw.matchAll(contrast)].map(match => spokenReplacementCounts(raw.slice(match.index + match[0].length)))
+  const decisive = [...raw.matchAll(contrast)].map(match => spokenCorrectionCounts(raw.slice(match.index + match[0].length)))
     .filter(counts => counts.length).at(-1) || stated;
   if (!decisive.length || decisive.some(count => count.amount !== amount)
-    || !spokenReplacementCounts(normalize(evidence)).some(count => count.amount === amount)) return false;
+    || !spokenCorrectionCounts(normalize(evidence)).some(count => count.amount === amount)) return false;
   // An earlier number is allowed only as the old count, not as a second correction.
   if (amount !== Number(line.cantidad) && stated.some(count => count.amount !== amount && count.amount !== Number(line.cantidad))) return false;
   const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(line.unidad));
   return decisive.every(({ unit }) => !unit || (grams ? /^(?:g|gr|gramos?)$/u : /^(?:und|uds?|unidades?)$/u).test(unit));
+}
+
+function combinedQuantityEvidence(rawText, finished, material) {
+  const text = rawText.trim().normalize('NFC');
+  const spans = draftEvidenceSpans(text, [finished.evidencia, material.evidencia]);
+  if (!spans) throw guideError('Separa la evidencia de los conformes de la cantidad del insumo. No cambié el borrador.');
+  // Remove only the other field's counts; nearby negations must still be visible to the validator.
+  const withoutCounts = ([start, end]) => {
+    const masked = text.slice(start, end).replace(/(?<![\p{L}\p{N}_-])(?:\d+(?:[.,]\d+)?|\p{L}+)(?![\p{L}\p{N}_-])/gu,
+      token => quantity(token) == null ? token : ' '.repeat(token.length));
+    return text.slice(0, start) + masked + text.slice(end);
+  };
+  return { finished: withoutCounts(spans[1]), material: withoutCounts(spans[0]) };
 }
 
 async function registeredReplacementByAlias(db, draft, order, term) {
@@ -1823,7 +1836,7 @@ async function correctRegisteredReplacementQuantity(db, draft, order, rawText, a
   }
   const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(line.unidad));
   if (data.cantidad == null || data.cantidad > 999999999 || (!grams && !Number.isSafeInteger(data.cantidad))
-    || !groundedRegisteredReplacementQuantity(rawText, evidence, data.cantidad, line)) {
+    || !groundedCorrectionQuantity(rawText, evidence, data.cantidad, line)) {
     throw guideError(`¿Cuál es la cantidad nueva de esa partida en ${line.unidad || 'und'}? No cambié el borrador.`);
   }
   const candidate = { ...line, cantidad: data.cantidad };
@@ -1968,6 +1981,7 @@ async function structuredCloseMaterialIntent(input) {
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
   const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
   const correctsRegistered = advance.intencion === 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA';
+  const correctsBothQuantities = correctsRegistered && report && Object.hasOwn(report, 'terminado');
   const correctsReason = advance.intencion === 'CORREGIR_MOTIVO_REPOSICION_REGISTRADA';
   const selectsLot = advance.intencion === 'ELEGIR_LOTE_REPOSICION';
   const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
@@ -1981,8 +1995,8 @@ async function structuredCloseMaterialIntent(input) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
-  if (correctsRegistered && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
-    throw guideError('Corrige solo la cantidad de esa reposición. No cambié el borrador.');
+  if (correctsRegistered && (mixed || (input.recoveredEnvelope && !correctsBothQuantities))) {
+    throw guideError('Indica las cantidades que quieres corregir en un solo reporte. No cambié el borrador.');
   }
   if (correctsReason && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Corrige solo el motivo de esa reposición. No cambié el borrador.');
@@ -2010,6 +2024,13 @@ async function structuredCloseMaterialIntent(input) {
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
   if (hasMaterials && (evidence != null || !reportsReplacement)) assertDraftEvidence(rawText, evidence);
+  let quantityEvidence;
+  if (correctsBothQuantities) {
+    checkDraftFields(finished, ['conformes', 'evidencia'], 'Indica solo la cantidad de conformes y la cantidad de esa reposición.');
+    if (!Object.hasOwn(finished, 'conformes')) throw guideError('¿Cuántas unidades conformes quedaron? No cambié el borrador.');
+    structuredMaterialData(rawText, { producto: advance.producto }, evidence);
+    quantityEvidence = combinedQuantityEvidence(rawText, finished, advance);
+  }
   if (correctsPending && advance.cantidad == null) {
     throw guideError('Dime qué dato de la reposición quieres corregir y cuál es el valor correcto. No cambié el borrador.');
   }
@@ -2054,6 +2075,10 @@ async function structuredCloseMaterialIntent(input) {
     if (draft.materialPending?.discardedOrigin && (reportsDamage || reportsReplacement || reportsNone)) {
       throw guideError('Verifica primero el origen de la reposición pendiente. No cambié el borrador.');
     }
+    if (quantityEvidence && !groundedCorrectionQuantity(quantityEvidence.finished, finished.evidencia, finished.conformes,
+      { cantidad: draft.conforming, unidad: 'und' })) {
+      throw guideError('Verifica cuántas unidades conformes quedaron. No cambié el borrador.');
+    }
     if (finished) {
       applyFinishedCloseEdit(draft, finished);
       await validateCloseFields(db, order, draft);
@@ -2084,7 +2109,7 @@ async function structuredCloseMaterialIntent(input) {
     } else if (correctsReason) {
       await correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence);
     } else if (registeredQuantity) {
-      await correctRegisteredReplacementQuantity(db, draft, order, rawText, advance, evidence);
+      await correctRegisteredReplacementQuantity(db, draft, order, quantityEvidence?.material ?? rawText, advance, evidence);
     } else if (correctsPending) {
       await correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (selectsLot) {
