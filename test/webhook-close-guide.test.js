@@ -394,6 +394,35 @@ test('BBC puede mostrar y elegir otros lotes de una partida sin cambiar la ubica
   }
 });
 
+test('BBC corrige el motivo afirmado por audio sin pedir cantidad ni tocar otros campos', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'Fue porque la rosca venía deformada';
+  const phrase = `Te aclaro por qué tuve que reemplazar las tapas: no fue porque se rajaran al apretarlas. ${evidence}. Todo lo demás queda igual.`;
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'tapas-l-l-23',
+    ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|tapas-l-l-23|B11' };
+  const before = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  closeDraft = JSON.stringify(before);
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const intencion = 'CORREGIR_MOTIVO_REPOSICION_REGISTRADA';
+    const params = { avance_materiales: { intencion, producto: 'tapas', motivo: 'la rosca venía deformada', evidencia: evidence } };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+    const res = await invoke(action, phrase, params, phrase, false, phrase, { body: { info, kw: 'g0m@s' } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, intencion);
+    assert.equal(res.body.context.close_material_recovery, undefined);
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.match(res.body.mensaje, /2 und \| Lote de reposición: tapas-l-l-23 \| Causa: la rosca venía deformada \| Ubicación: B11/u);
+    assert.deepEqual(JSON.parse(closeDraft), { ...before, materials: [{ ...line, motivo: 'la rosca venía deformada' }] });
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('la corrección de tres a dos tapas por alias llega al borrador sin tocar inventario', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'De las tres que te dije, en realidad solo usé dos';

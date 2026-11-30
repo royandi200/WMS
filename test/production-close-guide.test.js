@@ -354,6 +354,45 @@ test('consultar otros lotes de la partida registrada conserva B11 y solo cambia 
   assert.ok(db.writes.every(sql => /INSERT INTO produccion_cierre_borradores/u.test(sql)));
 });
 
+test('la corrección de motivo aplica solo la causa afirmada que envía BBC', async () => {
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'tapas-l-l-23',
+    ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|tapas-l-l-23|B11' };
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló', wasteClassified: true,
+    location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  const makeDb = (draft = initialDraft) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft });
+  const db = makeDb();
+  const evidence = 'Fue porque la rosca venía deformada';
+  const audio = `Te aclaro por qué tuve que reemplazar las tapas: no fue porque se rajaran al apretarlas. ${evidence}. Todo lo demás queda igual.`;
+  const intention = 'CORREGIR_MOTIVO_REPOSICION_REGISTRADA';
+  const send = ({ rawText = audio, literal = evidence, motivo = 'la rosca venía deformada', connection = db,
+    extra = {}, nested = false } = {}) => {
+    const advance = { intencion: intention, producto: 'tapas', motivo, evidencia: literal, ...extra };
+    return advanceCloseGuide({ db: connection, userId: 7, implicitContext: true, rawText,
+      params: nested ? { reporte_cierre: { reposicion: advance } } : { avance_materiales: advance } });
+  };
+  await assert.rejects(send({ motivo: 'se rajaran al apretarlas', literal: 'se rajaran al apretarlas' }), /motivo correcto/u);
+  await assert.rejects(send({ motivo: 'fragilidad del empaque' }), /motivo correcto/u);
+  await assert.rejects(send({ rawText: 'En las tapas, ¿la rosca venía deformada?', literal: 'la rosca venía deformada' }), /motivo correcto/u);
+  await assert.rejects(send({ extra: { cantidad: 3, lote: 'OTRO', ubicacion: 'B12' } }), /datos de la reposición/u);
+  const multiple = makeDb({ ...initialDraft, materials: [line, { ...line, lote: 'OTRO' }] });
+  await assert.rejects(send({ connection: multiple }), /más de una reposición/u);
+  assert.equal(multiple.writes.length, 0);
+  await assert.rejects(advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText: audio,
+    params: { avance_materiales: { intencion: 'CORREGIR_REPOSICION_PENDIENTE', producto: 'tapas', evidencia: evidence } } }),
+  /qué dato de la reposición quieres corregir/u);
+  assert.equal(db.writes.length, 0);
+
+  const result = await send({ nested: true });
+  assert.deepEqual(result.draft, { ...initialDraft, materials: [{ ...line, motivo: 'la rosca venía deformada' }] });
+  assert.equal(result.materialIntent, intention);
+  assert.equal(result.params, undefined);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+  const variant = await send({ connection: makeDb(), rawText: 'Cambié las tapas por rebabas en el borde, no por el color.',
+    literal: 'por rebabas en el borde', motivo: 'rebabas en el borde' });
+  assert.equal(variant.draft.materials[0].motivo, 'rebabas en el borde');
+});
+
 test('la corrección de cantidad por alias conserva el lote de la única partida registrada', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3, lote: 'TPGG-2610-A',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|3|TPGG-2610-A|B11' };

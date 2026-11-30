@@ -1833,6 +1833,34 @@ async function correctRegisteredReplacementQuantity(db, draft, order, rawText, a
   line.validatedLotKey = candidate.validatedLotKey;
 }
 
+function groundedReplacementReason(rawText, evidence, motive) {
+  const value = normalize(motive);
+  if (!value || /^(?:no|ni)\s+(?:fue|es|era)\b/u.test(value)) return false;
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = new RegExp(`(?<![a-z0-9_-])${literal}(?![a-z0-9_-])`, 'gu');
+  if (!normalize(evidence).match(pattern)) return false;
+  const raw = normalize(rawText);
+  const mentions = [...raw.matchAll(pattern)];
+  // Verify the reason supplied by BBC against its full context, even if its evidence omits a negation.
+  return mentions.length > 0 && mentions.every(({ index }) => {
+    const prefix = raw.slice(0, index).split(/[.!?;:]|\b(?:sino|pero|en cambio)\b|,\s*(?=(?:fue|era|es)\b)/u).at(-1);
+    const suffix = raw.slice(index + value.length).split(/[.!;:]/u)[0];
+    return !/[¿?]/u.test(prefix + suffix)
+      && !/\b(?:no|ni|nunca|tampoco|quizas?|tal vez|puede que|creo que)\b/u.test(prefix);
+  });
+}
+
+async function correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence) {
+  const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
+  const motivo = draftFieldText(advance.motivo, 255, 'el motivo nuevo de la reposición');
+  const clean = cleanMaterialCause(motivo);
+  if (!clean || !groundedReplacementReason(rawText, evidence, clean)) {
+    throw guideError('¿Cuál es el motivo correcto de esa reposición? No cambié el borrador.');
+  }
+  const { line } = await registeredReplacementByAlias(db, draft, order, producto);
+  line.motivo = clean;
+}
+
 async function searchRegisteredReplacementLots(db, draft, order, rawText, advance, evidence) {
   const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
   const { line, index } = await registeredReplacementByAlias(db, draft, order, producto);
@@ -1940,6 +1968,7 @@ async function structuredCloseMaterialIntent(input) {
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
   const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
   const correctsRegistered = advance.intencion === 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA';
+  const correctsReason = advance.intencion === 'CORREGIR_MOTIVO_REPOSICION_REGISTRADA';
   const selectsLot = advance.intencion === 'ELEGIR_LOTE_REPOSICION';
   const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
@@ -1948,12 +1977,15 @@ async function structuredCloseMaterialIntent(input) {
   const searchesRegisteredLots = searchesLots && Object.hasOwn(advance, 'producto');
   const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !correctsReason && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
   if (correctsRegistered && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Corrige solo la cantidad de esa reposición. No cambié el borrador.');
+  }
+  if (correctsReason && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
+    throw guideError('Corrige solo el motivo de esa reposición. No cambié el borrador.');
   }
   if (selectsLot && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
@@ -1970,13 +2002,17 @@ async function structuredCloseMaterialIntent(input) {
   }
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
-      : correctsPending || correctsRegistered ? ['producto', 'cantidad'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
+      : correctsPending || correctsRegistered ? ['producto', 'cantidad'] : correctsReason ? ['producto', 'motivo']
+        : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
         : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesRegisteredLots ? ['ubicacion', 'producto']
           : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
   const evidence = advance.evidencia ?? (mixed ? params.evidencia : undefined);
   if (hasMaterials && (evidence != null || !reportsReplacement)) assertDraftEvidence(rawText, evidence);
+  if (correctsPending && advance.cantidad == null) {
+    throw guideError('Dime qué dato de la reposición quieres corregir y cuál es el valor correcto. No cambié el borrador.');
+  }
   if (selectsLot && (!Number.isSafeInteger(advance.opcion) || advance.opcion < 1
     || !groundedLotSelection(evidence, advance.opcion) || !groundedLotSelection(rawText, advance.opcion))) {
     throw guideError('¿Cuál opción de lote verificaste? Indica un solo número de la lista. No cambié el borrador.');
@@ -1994,7 +2030,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !correctsReason && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
@@ -2045,6 +2081,8 @@ async function structuredCloseMaterialIntent(input) {
       }
     } else if (decidesReplacement) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
+    } else if (correctsReason) {
+      await correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence);
     } else if (registeredQuantity) {
       await correctRegisteredReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (correctsPending) {
@@ -2105,7 +2143,7 @@ async function structuredCloseMaterialIntent(input) {
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
     }
-    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity) && completeCloseDraft(draft);
+    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity || correctsReason) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
