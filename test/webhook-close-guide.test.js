@@ -253,6 +253,60 @@ test('log 23584: una duda de conteo conserva el borrador y no recalcula las opci
   }
 });
 
+test('log 23586: BUSCAR_LOTES mal enrutado solo muestra opciones de la reposición activa', async () => {
+  const action = 'BUSCAR_LOTES';
+  const phrase = 'Muéstrame los lotes de A18 para las dos tapas de la reposición pendiente';
+  const params = { avance_materiales: { intencion: action, ubicacion: 'A18', evidencia: phrase } };
+  const previous = { orderId: 103, conforming: 9, waste: 0, location: 'C1',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: 'C1', damageReport: true, replacementDecision: true,
+    } };
+  const initial = JSON.stringify(previous);
+  lastWorkflowAction = 'CERRAR_ORDEN_PRODUCCION';
+  closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' }];
+  try {
+    for (const [route, recovery] of [['CERRAR_ORDEN_PRODUCCION', undefined], [action, action]]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const res = await invoke(route, phrase, params, phrase, true);
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.equal(res.body.context.close_action_recovery, recovery);
+      assert.match(res.body.mensaje, /132467CA/u);
+      assert.doesNotMatch(res.body.mensaje, /confirmo cierre/u);
+      const { materialChoice, ...unchanged } = JSON.parse(closeDraft);
+      assert.deepEqual(unchanged, previous);
+      assert.equal(materialChoice.ubicacion, 'A18');
+      assert.deepEqual(materialChoice.options.map(item => item.lote), ['132467CA']);
+      assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+    }
+
+    for (const bad of [{}, { ...params, editar_borrador: true }, { ...params, id_orden: 101 },
+      { avance_materiales: { ...params.avance_materiales, intencion: 'DECIDIR_REPOSICION' } },
+      { avance_materiales: { ...params.avance_materiales, evidencia: 'de C1', ubicacion: 'C1' } }]) {
+      closeDraft = initial;
+      const blocked = await invoke(action, phrase, bad, phrase, true);
+      assert.equal(blocked.body.ok, false);
+      assert.equal(closeDraft, initial);
+    }
+
+    const malformed = JSON.stringify({ '@ction': action, body: phrase, params }) + '}';
+    const blocked = await invoke(action, phrase, params, phrase, true, undefined, { body: { info: malformed } });
+    assert.equal(blocked.body.error, 'INVALID_CLOSE_ENVELOPE');
+    assert.equal(closeDraft, initial);
+
+    closeDraft = null;
+    const missing = await invoke(action, phrase, params);
+    assert.equal(missing.body.ok, false);
+    assert.equal(closeDraft, null);
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
+    closeDraft = null;
+  }
+});
+
 test('confirmar una versión anterior del cierre se rechaza antes de mover inventario', async () => {
   const { closeProductionOrder } = require('../api/_lib/production-close');
   const firstReview = { orderId: 101, conforming: 2, waste: 0, location: 'C2',

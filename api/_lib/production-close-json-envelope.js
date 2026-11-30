@@ -1,7 +1,7 @@
 const { currentUserText } = require('./builderbot-user-text');
 
 function declaresCloseReport(candidate) {
-  return /(?<!\\)"(?:@ction|action)"\s*:\s*"(?:CERRAR_ORDEN_PRODUCCION|SOLICITAR_CIERRE_PRODUCCION)"|(?<!\\)"reporte_cierre"\s*:/u.test(candidate);
+  return /(?<!\\)"(?:@ction|action)"\s*:\s*"(?:CERRAR_ORDEN_PRODUCCION|SOLICITAR_CIERRE_PRODUCCION|BUSCAR_LOTES)"|(?<!\\)"reporte_cierre"\s*:/u.test(candidate);
 }
 
 function countProperties(value) {

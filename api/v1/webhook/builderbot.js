@@ -1733,7 +1733,7 @@ module.exports = async (req, res) => {
 
     const structuredCountQuestion = action === 'CERRAR_ORDEN_PRODUCCION'
       && params.editar_borrador === true && params.aclarar === 'conteo_conformes';
-    if (['CERRAR_ORDEN_PRODUCCION', 'SOLICITAR_CIERRE_PRODUCCION', 'REPORTE_MERMA', 'UNKNOWN', 'MODO_CHARLA'].includes(action)
+    if (['CERRAR_ORDEN_PRODUCCION', 'SOLICITAR_CIERRE_PRODUCCION', 'BUSCAR_LOTES', 'REPORTE_MERMA', 'UNKNOWN', 'MODO_CHARLA'].includes(action)
       && hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE)) {
       const countText = currentUserText(rawBody, {}, { allowParams: false }) || contractUserText;
       if ((structuredCountQuestion || isUncertainConformingCount(countText)) && (await pendingCloseDraft(db, user.id))?.orderId) {
@@ -1751,7 +1751,7 @@ module.exports = async (req, res) => {
       }
     }
 
-    const handleCloseDraft = async userText => {
+    const handleCloseDraft = async (userText, recoveredAction = null) => {
       const result = await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
         implicitContext: await lastProcessedWorkflowAction(db, from) === action });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
@@ -1760,6 +1760,7 @@ module.exports = async (req, res) => {
         ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
         ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
         ...(envelope.closeJson ? { close_json_recovery: envelope.closeJson } : {}),
+        ...(recoveredAction ? { close_action_recovery: recoveredAction } : {}),
       };
       const body = { ok: true, message: result.message, mensaje: result.message, context };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
@@ -1769,6 +1770,17 @@ module.exports = async (req, res) => {
     if (envelope.closeJson === 'trailing-brace') {
       if (!hasCapability(userRoles, capabilityForAction(action))) throw draftInputError('No tienes permiso para editar este borrador.');
       return await handleCloseDraft(currentUserText(rawBody, {}, { allowParams: false }));
+    }
+
+    if (action === 'BUSCAR_LOTES') {
+      const msg = 'Indica qué lotes quieres consultar para la reposición pendiente. No cambié el borrador.';
+      checkDraftFields(params, ['id_orden', 'avance_materiales'], msg);
+      if (params.avance_materiales?.intencion !== 'BUSCAR_LOTES') throw draftInputError(msg);
+      if (!hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE)) {
+        throw draftInputError('No tienes permiso para revisar este borrador de cierre.');
+      }
+      action = 'CERRAR_ORDEN_PRODUCCION';
+      return await handleCloseDraft(currentUserText(rawBody, {}, { allowParams: false }), 'BUSCAR_LOTES');
     }
 
     const canPick = hasCapability(userRoles, CAPABILITIES.PRODUCTION_PICK);
