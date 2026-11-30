@@ -57,5 +57,7 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /CORREGIR_REPOSICION_PENDIENTE[^\n]*No uses `partida`/u);
   assert.match(contract, /"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapa","cantidad":1/u);
   assert.match(contract, /"reporte_cierre":\{"terminado":\{"motivo_merma_pt":"empaque deformado"[^\n]+"reposicion":\{"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapas","cantidad":2/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /DESCARTAR_ORIGEN_REPOSICION[^\n]+No uses `BUSCAR_LOTES` sin filtro/u);
+  assert.match(contract, /"intencion":"DESCARTAR_ORIGEN_REPOSICION","producto":"tapas","ubicacion_descartada":"A8"/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });

@@ -25,12 +25,15 @@ function recoverCloseDraftReport(candidate, rawBody) {
 
   let info;
   try { info = JSON.parse(text.slice(0, -1)); } catch { return null; }
-  const report = info?.params?.reporte_cierre;
-  if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !report?.terminado
-    || !RECOVERABLE_REPLACEMENT_INTENTS.has(report?.reposicion?.intencion)
+  const params = info?.params;
+  const report = params?.reporte_cierre;
+  const material = report?.reposicion ?? params?.avance_materiales;
+  const discardsOrigin = material?.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
+  if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !params
+    || (!discardsOrigin && (!report?.terminado || !RECOVERABLE_REPLACEMENT_INTENTS.has(material?.intencion)))
     || Object.keys(info).some(key => !['kw', '@ction', 'priority', 'body', 'text', 'query', 'params'].includes(key))
-    || Object.keys(info.params).some(key => !['id_orden', 'reporte_cierre'].includes(key))
-    || Object.keys(report).some(key => !['terminado', 'reposicion'].includes(key))) return null;
+    || Object.keys(params).some(key => !['id_orden', report ? 'reporte_cierre' : 'avance_materiales'].includes(key))
+    || (report && Object.keys(report).some(key => !['terminado', 'reposicion'].includes(key)))) return null;
   // JSON.parse silently keeps the last copy of a duplicate key.
   const suppliedProperties = [...text.matchAll(/"(?:[^"\\]|\\.)*"\s*(:)?/gu)].filter(match => match[1]).length;
   if (suppliedProperties !== countProperties(info)) return null;
@@ -40,13 +43,14 @@ function recoverCloseDraftReport(candidate, rawBody) {
     typeof info[key] === 'string' && info[key].trim() === utterance)) return null;
 
   const original = utterance.normalize('NFC');
-  const spans = [report.terminado, report.reposicion].map(part => {
+  const spans = (report?.terminado ? [report.terminado, material] : [material]).map(part => {
     const literal = typeof part.evidencia === 'string' && part.evidencia.trim().normalize('NFC');
     const start = literal ? original.indexOf(literal) : -1;
     return start >= 0 && start === original.lastIndexOf(literal) ? [start, start + literal.length] : null;
   });
-  const [finished, material] = spans;
-  if (!finished || !material || (finished[1] > material[0] && material[1] > finished[0])) return null;
+  if (spans.some(span => !span)) return null;
+  const [left, right] = spans;
+  if (right && left[1] > right[0] && right[1] > left[0]) return null;
 
   return info;
 }

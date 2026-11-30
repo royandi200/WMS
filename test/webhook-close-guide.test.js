@@ -446,6 +446,101 @@ test('una corrección conjunta de una partida numerada conserva su lote y su con
   }
 });
 
+test('log 23608: descartar A8 invalida sus opciones sin adivinar origen ni lote', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'Corrijo lo de las dos tapas: no las saqué de A8';
+  const phrase = `${evidence}. No recuerdo de dónde las saqué ni cuál era el lote. Tengo que verificarlo.`;
+  const discard = { intencion: 'DESCARTAR_ORIGEN_REPOSICION', producto: 'tapas', ubicacion_descartada: 'A8', evidencia: evidence };
+  const pending = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+    motivo: 'ruptura', lote: null, ubicacion: 'C1', damageReport: true, replacementDecision: true };
+  const previous = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true, reason: 'empaque deformado', location: 'C2',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: pending,
+    materialChoice: { target: 'pending', sku: pending.sku, producto: pending.producto, cantidad: 2,
+      unidad: 'und', ubicacion: 'A8', page: 0, options: [{ lote: 'Q1123-TPBI', ubicacion: 'A8', disponible: 30 }] } };
+  const initial = JSON.stringify(previous);
+  const pack = params => JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+  const lookup = { intencion: 'BUSCAR_LOTES', evidencia: phrase };
+  const stockRead = () => writes.some(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql));
+  const inventoryWritten = () => writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql));
+  lastWorkflowAction = action;
+  closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' }];
+  try {
+    for (const data of [lookup, { ...lookup, ubicacion: 'A8' }, { ...discard, ubicacion_descartada: 'C1' }]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const blocked = await invoke(action, phrase, { avance_materiales: data });
+      assert.equal(blocked.body.ok, false);
+      assert.equal(closeDraft, initial);
+      assert.equal(stockRead(), false);
+    }
+    for (const [params, repaired] of [
+      [{ avance_materiales: discard }, false],
+      [{ avance_materiales: discard }, true],
+      [{ reporte_cierre: { reposicion: discard } }, true],
+    ]) {
+      closeDraft = initial;
+      writes.length = 0;
+      const res = await invoke(action, phrase, params, phrase, true, phrase,
+        repaired ? { body: { info: pack(params) + '}' } } : {});
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_material_intent, discard.intencion);
+      assert.equal(res.body.context.close_json_recovery, repaired ? 'trailing-brace' : undefined);
+      assert.match(res.body.mensaje, /Descarté \*A8\*[\s\S]*Verifica de dónde/u);
+      assert.doesNotMatch(res.body.mensaje, /Q1123-TPBI|opción 1|confirmo cierre/u);
+      assert.deepEqual(JSON.parse(closeDraft), { ...previous, materialChoice: null,
+        materialPending: { ...pending, ubicacion: null, discardedOrigin: 'A8' }, lotValidationMessage: null });
+      assert.equal(stockRead(), false);
+      assert.equal(inventoryWritten(), false);
+    }
+
+    const held = closeDraft;
+    for (const text of ['opción 1', 'Confirmo cierre OP ID 103']) {
+      writes.length = 0;
+      const res = await invoke('MODO_CHARLA', text);
+      assert.match(res.body.mensaje, /verifica el origen|no se cerró/u);
+      assert.equal(closeDraft, held);
+      assert.equal(inventoryWritten(), false);
+    }
+    const bare = 'No sé el lote, muéstrame las opciones';
+    const rejected = await invoke(action, bare, { avance_materiales: { ...lookup, evidencia: bare } });
+    assert.equal(rejected.body.ok, false);
+    assert.equal(closeDraft, held);
+
+    const badLot = 'Verifiqué que las tapas salieron del lote 123456';
+    const rejectedLot = await invoke(action, badLot, { avance_materiales: { intencion: 'DECIDIR_REPOSICION',
+      confirmacion_reposicion: true, lote_reposicion: '123456', evidencia: badLot } });
+    assert.equal(rejectedLot.body.ok, false);
+    assert.equal(closeDraft, held);
+
+    const verifiedLot = 'Verifiqué que las tapas salieron del lote ACC-260910-TPBI';
+    const verified = await invoke(action, verifiedLot, { avance_materiales: { intencion: 'DECIDIR_REPOSICION',
+      confirmacion_reposicion: true, lote_reposicion: 'ACC-260910-TPBI', evidencia: verifiedLot } });
+    assert.equal(verified.body.ok, true, verified.body.message);
+    const resolved = JSON.parse(closeDraft);
+    assert.equal(resolved.materialPending, null);
+    assert.equal(resolved.materials[0].lote, 'ACC-260910-TPBI');
+    assert.equal(resolved.materials[0].discardedOrigin, undefined);
+    assert.equal(inventoryWritten(), false);
+
+    closeDraft = held;
+
+    const source = 'Ya verifiqué que las dos tapas salieron de A18';
+    const resumed = await invoke(action, source, { avance_materiales: { ...lookup, ubicacion: 'A18', evidencia: source } });
+    assert.equal(resumed.body.ok, true, resumed.body.message);
+    assert.match(resumed.body.mensaje, /132467CA/u);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(draft.materialPending.ubicacion, 'A18');
+    assert.equal(draft.materialPending.discardedOrigin, undefined);
+    assert.equal(draft.materialChoice.ubicacion, 'A18');
+    assert.equal(inventoryWritten(), false);
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
+    closeDraft = null;
+  }
+});
+
 test('confirmar una versión anterior del cierre se rechaza antes de mover inventario', async () => {
   const { closeProductionOrder } = require('../api/_lib/production-close');
   const firstReview = { orderId: 101, conforming: 2, waste: 0, location: 'C2',
