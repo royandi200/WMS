@@ -9,6 +9,7 @@ let latestStartedNotice = null;
 let latestReleasedNotice = null;
 let lastWorkflowAction = null;
 let closeLotOptions = null;
+let inactiveCloseLocation = null;
 let pickReview = null;
 let pickAllocations = null;
 const user = { id: 7, nombre: 'Operario QA', telefono: '573150000059', activo: 1,
@@ -73,7 +74,10 @@ require.cache[dbPath] = {
         if (/FROM ordenes_produccion op\s+LEFT JOIN usuarios/u.test(sql)) return [[{
           id: params[0], codigo_orden: 'OP-20260924-000101', estado: 'EN_PROCESO',
         }]];
-        if (/FROM ubicaciones u JOIN bodegas b/u.test(sql)) return [[{ codigo: String(params[0]).toUpperCase() }]];
+        if (/FROM ubicaciones u JOIN bodegas b/u.test(sql)) {
+          const code = String(params[0]).toUpperCase();
+          return [code === inactiveCloseLocation ? [] : [{ codigo: code }]];
+        }
         if (/FROM produccion_materiales pm JOIN productos/u.test(sql)) return [[{
           producto_id: 6, unidad: 'und', sku: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO',
         }]];
@@ -633,6 +637,72 @@ test('log 23614: una cantidad de tapas dudosa no queda disponible para elegir lo
     assert.equal(closeDraft, initial);
   } finally {
     lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
+test('log 23620: una llave sobrante permite consultar el nuevo origen solo con cantidad y origen comprobados', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'Ya comprobé de dónde salieron las tres tapas que repuse: las saqué de A18. Todavía no sé cuál era el lote. ¿Qué lotes puedo revisar en A18?';
+  const pending = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 3,
+    motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: true, discardedOrigin: 'A8' };
+  const previous = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true, reason: 'empaque deformado', location: 'C2',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: pending, materialChoice: null };
+  const option = { lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' };
+  const send = (text, location) => {
+    const reposicion = { intencion: 'BUSCAR_LOTES', ubicacion: location, evidencia: text };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: text, text, query: text,
+      params: { reporte_cierre: { reposicion } } }) + '}';
+    return invoke(action, text, {}, text, true, text, { body: { info } });
+  };
+  const inventoryWritten = () => writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql));
+  lastWorkflowAction = action;
+  closeLotOptions = [option, { lote: 'Q1123-TPBI', ubicacion: 'A8', disponible: 30 }];
+  inactiveCloseLocation = 'Z99';
+  try {
+    for (const text of [phrase, phrase.replaceAll('A18', 'A 18')]) {
+      writes.length = 0;
+      closeDraft = JSON.stringify(previous);
+      const res = await send(text, 'A18');
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_json_recovery, 'trailing-brace');
+      assert.equal(res.body.context.close_material_recovery, 'verified-new-lot-origin');
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.match(res.body.mensaje, /Reposición: 3 und[\s\S]*132467CA/u);
+      assert.doesNotMatch(res.body.mensaje, /Q1123-TPBI|confirmo cierre/u);
+      const draft = JSON.parse(closeDraft);
+      assert.deepEqual(draft.materials, []);
+      assert.equal(draft.materialPending.cantidad, 3);
+      assert.equal(draft.materialPending.ubicacion, 'A18');
+      assert.equal(draft.materialPending.lote, null);
+      assert.equal(draft.materialPending.discardedOrigin, undefined);
+      assert.deepEqual(draft.materialChoice.options, [option]);
+      assert.equal(inventoryWritten(), false);
+    }
+
+    for (const [text, location, materialPending = pending] of [
+      ['No sé si las saqué de A18', 'A18'],
+      ['Las saqué de A18 o de A14', 'A18'],
+      ['Muéstrame opciones en A18', 'A18'],
+      ['Ya verifiqué: las saqué de A8', 'A8'],
+      ['Ya verifiqué: las saqué de Z99', 'Z99'],
+      [phrase, 'A18', { ...pending, cantidad: null, quantityNeedsVerification: true }],
+      [phrase, 'A18', { ...pending, cantidad: 0 }],
+      [phrase, 'A18', { ...pending, discardedOrigin: undefined }],
+    ]) {
+      const initial = JSON.stringify({ ...previous, materialPending });
+      closeDraft = initial;
+      writes.length = 0;
+      const res = await send(text, location);
+      assert.equal(res.body.ok, false, text);
+      assert.equal(closeDraft, initial);
+      assert.ok(!writes.some(entry => /FROM stock s JOIN lots l ON BINARY/u.test(entry.sql)));
+      assert.equal(inventoryWritten(), false);
+    }
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
+    inactiveCloseLocation = null;
     closeDraft = null;
   }
 });

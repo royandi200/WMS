@@ -28,7 +28,7 @@ function recoverCloseDraftReport(candidate, rawBody) {
   const params = info?.params;
   const report = params?.reporte_cierre;
   const material = report?.reposicion ?? params?.avance_materiales;
-  // A repaired standalone lookup may only invalidate an explicitly denied active origin.
+  // The guide limits repaired standalone lookups to an explicit discard or a newly verified origin.
   const permitsNoFinished = ['DESCARTAR_ORIGEN_REPOSICION', 'CANTIDAD_REPOSICION_POR_VERIFICAR', 'BUSCAR_LOTES']
     .includes(material?.intencion);
   if (info?.['@ction'] !== 'CERRAR_ORDEN_PRODUCCION' || !params

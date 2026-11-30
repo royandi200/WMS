@@ -558,6 +558,17 @@ function deniesLookupLocation(evidence, code) {
     .test(normalize(evidence));
 }
 
+function affirmsLookupOrigin(evidence, code) {
+  const text = normalize(evidence);
+  const token = normalize(code).replace(/^([a-z])(\d+)$/u, '$1\\s*$2');
+  const source = '(?:saque|sacamos|sacaron|tome|tomamos|salio|salieron|venian|fue|fueron|(?:el\\s+)?origen\\s+(?:correcto\\s+)?(?:es|fue))';
+  const origin = new RegExp(`\\b${source}\\s+(?:(?:de|desde|en)\\s+)?(?:la\\s+)?(?:ubicacion\\s+)?${token}(?![a-z0-9_-])`, 'u');
+  const hedge = /\b(?:no (?:se|recuerdo|estoy segur[oa]|tengo clar[oa])\s+(?:si|de donde|donde|el origen)|creo que|tal vez|quizas?|puede que|no fue|no salio|no salieron)\b/u;
+  const rack = '(?:[a-z][a-z0-9-]*\\d[a-z0-9-]*|[a-z]\\s+\\d+)';
+  const alternatives = new RegExp(`\\b${rack}\\s+[ou]\\s+(?:(?:de|desde|en)\\s+)?${rack}\\b`, 'u');
+  return text.split(/[.,;!?]+/u).some(clause => origin.test(clause) && !hedge.test(clause) && !alternatives.test(clause));
+}
+
 async function orderMaterials(db, orderId) {
   const [rows] = await db.execute(
     `SELECT pm.producto_id, pm.unidad, p.siigo_code AS sku, p.nombre
@@ -1460,15 +1471,17 @@ async function validateCloseFields(db, order, draft) {
   if (draft.waste != null && (!Number.isInteger(draft.waste) || draft.waste < 0)) {
     throw guideError('La merma debe ser cero o un número entero de unidades.');
   }
-  if (draft.location) {
-    const [locations] = await db.execute(
-      `SELECT u.codigo FROM ubicaciones u JOIN bodegas b ON b.id = u.bodega_id
-        WHERE UPPER(u.codigo) = UPPER(?) AND u.activa = 1 AND b.activa = 1 LIMIT 1`,
-      [draft.location]
-    );
-    if (!locations.length) throw guideError(`La ubicación ${draft.location} no existe o no está activa. Indica otra.`);
-    draft.location = locations[0].codigo;
-  }
+  if (draft.location) draft.location = await validateActiveCloseLocation(db, draft.location);
+}
+
+async function validateActiveCloseLocation(db, location) {
+  const [locations] = await db.execute(
+    `SELECT u.codigo FROM ubicaciones u JOIN bodegas b ON b.id = u.bodega_id
+      WHERE UPPER(u.codigo) = UPPER(?) AND u.activa = 1 AND b.activa = 1 LIMIT 1`,
+    [location]
+  );
+  if (!locations.length) throw guideError(`La ubicación ${location} no existe o no está activa. Indica otra.`);
+  return locations[0].codigo;
 }
 
 function draftFieldText(value, maxLength, label) {
@@ -1781,7 +1794,7 @@ async function structuredCloseMaterialIntent(input) {
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
   const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
-  const recoveryRequiresDiscard = input.recoveredEnvelope && searchesLots && !finished;
+  const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
   if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
@@ -1829,6 +1842,7 @@ async function structuredCloseMaterialIntent(input) {
     const draft = structuredClone(current?.orderId ? current : { orderId: prior.orderId, conforming: null,
       waste: null, reason: null, location: null, materials: [], materialsAnswered: false, reviewShown: false });
     let recoveredOriginDiscard = false;
+    let recoveredOriginVerified = false;
     if (draft.materialPending?.quantityNeedsVerification
       && (reportsDamage || reportsReplacement || reportsNone || searchesLots || decidesReplacement)) {
       throw guideError('Primero indícame cuántas unidades repusiste después de comprobar la cantidad. No seleccioné lote.');
@@ -1886,15 +1900,19 @@ async function structuredCloseMaterialIntent(input) {
         setPendingOriginDiscarded(draft, activeOrigin);
         recoveredOriginDiscard = true;
       } else {
-        if (recoveryRequiresDiscard || denied) {
+        const verifiedNewOrigin = item.discardedOrigin && advance.ubicacion != null && location !== item.discardedOrigin
+          && !item.quantityNeedsVerification && Number.isFinite(item.cantidad) && item.cantidad > 0
+          && affirmsLookupOrigin(evidence, location);
+        if (denied || (limitedRecoveredLookup && !verifiedNewOrigin)) {
           throw guideError('Verifica de dónde sacaste el insumo o indica el lote comprobado. No cambié el borrador.');
         }
         if (item.discardedOrigin && (advance.ubicacion == null || location === item.discardedOrigin)) {
           throw guideError('Verifica otra ubicación de origen o indica el lote que comprobaste físicamente. No cambié el borrador.');
         }
         if (item.discardedOrigin) {
-          item.ubicacion = location;
+          item.ubicacion = limitedRecoveredLookup ? await validateActiveCloseLocation(db, location) : location;
           delete item.discardedOrigin;
+          recoveredOriginVerified = limitedRecoveredLookup;
         }
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
@@ -1904,6 +1922,7 @@ async function structuredCloseMaterialIntent(input) {
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
       ...(recoveredOriginDiscard ? { materialDraftRecovery: 'negated-lot-origin' }
+        : recoveredOriginVerified ? { materialDraftRecovery: 'verified-new-lot-origin' }
         : recovered || mixed ? { materialDraftRecovery: recovered ? 'mixed-lot-lookup' : 'material-fields' } : {}),
       materialIntent: recoveredOriginDiscard ? 'DESCARTAR_ORIGEN_REPOSICION' : advance.intencion,
       ...(report ? { closeReport: true } : {}) };
