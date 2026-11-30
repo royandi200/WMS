@@ -41,6 +41,8 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   const contract = prompt.split('**Contrato de reposición en el cierre (prioridad).**')[1]?.split('Obligatorios:')[0];
   assert.ok(contract);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /\*\*Prioridad de cierre: identifica qué se dañó[^\n]+REPORTAR_DANO[^\n]+prevalece/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad de formato para cierres por texto y voz[^\n]+`params\.reporte_cierre`[^\n]+No incluyas `editar_borrador`/u);
+  assert.match(prompt, /Ejemplo de resultado y consulta de lote[^\n]+\n\s*\{\s*"reporte_cierre": \{\s*"terminado":[^\n]+\n\s*"reposicion": \{"intencion":"BUSCAR_LOTES"/u);
   assert.match(contract, /nunca lo mezcles con `avance_materiales` ni con `materiales_repuestos`/u);
   assert.match(contract, /«No repuse material», «No repuse ningún insumo»[^\n]*`"params":\{\}`/u);
   assert.match(contract, /«No, esas tapas no las repuse»[^\n]*no invalida otras reposiciones/u);

@@ -1588,8 +1588,31 @@ async function decideDamagedMaterialReplacement(db, draft, order, advance, evide
   }
 }
 
+function normalizeMixedLotLookup(rawText, params) {
+  const lookup = params.avance_materiales;
+  if (params.editar_borrador !== true || !Object.hasOwn(params, 'avance_cierre')
+    || lookup?.intencion !== 'BUSCAR_LOTES') return null;
+  const error = 'Separa el resultado del terminado de la consulta de lotes o vuelve a indicar ambos datos.';
+  checkDraftFields(params, ['editar_borrador', 'evidencia', 'avance_cierre', 'avance_materiales', 'id_orden'], error);
+  checkDraftFields(params.avance_cierre, ['conformes', 'merma_pt', 'motivo_merma_pt', 'ubicacion_pt'], error);
+  assertDraftEvidence(rawText, params.evidencia);
+  assertDraftEvidence(rawText, lookup.evidencia);
+  const combined = params.evidencia.trim().normalize('NFC');
+  const material = lookup.evidencia.trim().normalize('NFC');
+  // Recover only when the two literal clauses can be separated without interpreting them.
+  const finished = combined.startsWith(material) ? combined.slice(material.length)
+    : combined.endsWith(material) ? combined.slice(0, -material.length) : '';
+  const evidencia = finished.replace(/^[\s,;:.]+|[\s,;:.]+$/gu, '');
+  if (!evidencia) throw guideError(error);
+  return { ...(Object.hasOwn(params, 'id_orden') ? { id_orden: params.id_orden } : {}), reporte_cierre: {
+    terminado: { ...params.avance_cierre, evidencia }, reposicion: lookup,
+  } };
+}
+
 async function structuredCloseMaterialIntent(input) {
-  const { db, userId, rawText, params } = input;
+  const { db, userId, rawText } = input;
+  const recovered = normalizeMixedLotLookup(rawText, input.params);
+  const params = recovered || input.params;
   const report = params.reporte_cierre;
   const finished = report?.terminado;
   const advance = report?.reposicion ?? params.avance_materiales ?? {};
@@ -1629,8 +1652,8 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !existing?.orderId);
-  const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit(input);
+  const opensDraft = Boolean(report && !recovered && !existing?.orderId);
+  const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
   try {
@@ -1684,7 +1707,8 @@ async function structuredCloseMaterialIntent(input) {
     await saveDraft(db, userId, draft);
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
-      ...(mixed ? { materialDraftRecovery: 'material-fields' } : {}), materialIntent: advance.intencion,
+      ...(recovered || mixed ? { materialDraftRecovery: recovered ? 'mixed-lot-lookup' : 'material-fields' } : {}),
+      materialIntent: advance.intencion,
       ...(report ? { closeReport: true } : {}) };
   } catch (error) {
     await db.rollback().catch(() => {});

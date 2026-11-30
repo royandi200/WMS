@@ -8,6 +8,7 @@ let closeDraft = null;
 let latestStartedNotice = null;
 let latestReleasedNotice = null;
 let lastWorkflowAction = null;
+let closeLotOptions = null;
 let pickReview = null;
 let pickAllocations = null;
 const user = { id: 7, nombre: 'Operario QA', telefono: '573150000059', activo: 1,
@@ -21,6 +22,7 @@ require.cache[dbPath] = {
       async execute(sql, params = []) {
         if (closed) throw new Error('DB connection already closed');
         writes.push({ sql: String(sql), params });
+        if (/SELECT GET_LOCK\(/u.test(sql)) return [[{ acquired: 1 }]];
         if (/FROM usuarios u\s+LEFT JOIN roles r/u.test(sql)) return [[user]];
         if (/FROM bodegas WHERE activa = 1/u.test(sql)) return [[{ id: 1 }]];
         if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft
@@ -50,6 +52,9 @@ require.cache[dbPath] = {
               && (!params[5] || stock.id === Number(params[5])))
             : stocks.filter(stock => !params[2] || stock.ubicacion === params[2])];
         }
+        if (closeLotOptions && /FROM stock s JOIN lots l ON BINARY/u.test(sql)) {
+          return [closeLotOptions.filter(option => !params[3] || option.ubicacion === params[3])];
+        }
         if (/FROM lots/u.test(sql) && /UPPER\(lpn\)/u.test(sql)) return [params[0] === '123456'
           ? [] : [{ id: 1, lpn: String(params[0]).toUpperCase(), qty_current: 100,
             status: 'DISPONIBLE', bodega_id: 1 }]];
@@ -62,7 +67,7 @@ require.cache[dbPath] = {
         if (/FROM ordenes_produccion op JOIN productos p/u.test(sql)) return [[{
           id: params[0], codigo_orden: `OP-20260924-${String(params[0]).padStart(6, '0')}`,
           estado: 'EN_PROCESO',
-          cantidad_planeada: params[0] === 101 ? '3.000' : '2.000', producto_id: 74,
+          cantidad_planeada: params[0] === 103 ? '10.000' : params[0] === 101 ? '3.000' : '2.000', producto_id: 74,
           sku: '00102-PTASH60', producto: 'ASHWAGANDHA X 60',
         }]];
         if (/FROM ordenes_produccion op\s+LEFT JOIN usuarios/u.test(sql)) return [[{
@@ -117,10 +122,10 @@ process.env.BUILDERBOT_WEBHOOK_SECRET = 'qa-webhook-secret';
 process.env.DISABLE_OUTBOUND_NOTIFICATIONS = 'true';
 const handler = require('../api/v1/webhook/builderbot');
 
-async function invoke(action, text, params = {}, transportText = text, serializeInfo = false) {
+async function invoke(action, text, params = {}, transportText = text, serializeInfo = false, voiceText) {
   const info = { '@ction': action, body: text, params };
   const req = { method: 'POST', headers: { 'x-builderbot-secret': 'qa-webhook-secret' },
-    body: { from: user.telefono, body: transportText,
+    body: { from: user.telefono, body: transportText, voice_text: voiceText,
       info: serializeInfo ? JSON.stringify(info) : info } };
   const res = { statusCode: 200, body: null, setHeader() {},
     status(code) { this.statusCode = code; return this; },
@@ -845,6 +850,68 @@ test('un reporte mixto abre la OP literal y guarda lo declarado sin confirmar el
     assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
   } finally {
     lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
+test('audio mixto muestra el lote del insumo pendiente, aun con el formato doble del log 23572', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const pt = 'del producto terminado quedaron 8 buenas en C1 y ninguna salió dañada';
+  const material = 'las dos tapas que ya te reporté las saqué de A18 pero no anoté el lote ¿cuáles puedo revisar ahí?';
+  const ptFields = { conformes: 8, ubicacion_pt: 'C1', merma_pt: 0 };
+  const lookup = { intencion: 'BUSCAR_LOTES', evidencia: material, ubicacion: 'A18' };
+  const initial = JSON.stringify({ orderId: 103, conforming: 7, waste: 0, location: 'C1',
+    materials: [], materialsAnswered: false, reviewShown: false, materialPending: {
+      sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+      motivo: 'ruptura', lote: null, ubicacion: null, damageReport: true, replacementDecision: true,
+    } });
+  lastWorkflowAction = action;
+  closeLotOptions = [{ lote: '132467CA', ubicacion: 'A18', disponible: 250, vence: '2028-09-30' },
+    { lote: 'Q1123-TPBI', ubicacion: 'A8', disponible: 30 }];
+  const legacy = phrase => ({ editar_borrador: true, evidencia: phrase, avance_cierre: ptFields, avance_materiales: lookup });
+  const audio = `${pt} ${material}`;
+  try {
+    for (const [phrase, params, recovered] of [
+      [audio, { reporte_cierre: { terminado: { ...ptFields, evidencia: pt }, reposicion: lookup } }, false],
+      [audio, legacy(audio), true],
+      [`${material} ${pt}`, legacy(`${material} ${pt}`), true],
+    ]) {
+      writes.length = 0;
+      closeDraft = initial;
+      const res = await invoke(action, phrase, params, phrase, true, phrase);
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_report, true);
+      assert.equal(res.body.context.close_material_recovery, recovered ? 'mixed-lot-lookup' : undefined);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.match(res.body.mensaje, /132467CA/u);
+      assert.doesNotMatch(res.body.mensaje, /Q1123-TPBI|confirmo cierre/u);
+      const d = JSON.parse(closeDraft);
+      assert.equal(d.conforming, 8);
+      assert.equal(d.materialPending.cantidad, 2);
+      assert.equal(d.materialPending.lote, null);
+      assert.equal(d.materials.length, 0);
+      assert.equal(d.reviewShown, false);
+      assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+    }
+
+    for (const params of [
+      { ...legacy(audio), avance_cierre: { ...ptFields, conformes: 2 } },
+      { ...legacy(audio), avance_materiales: { ...lookup, ubicacion: 'C1' } },
+      { ...legacy(audio), confirmar_cierre: true },
+    ]) {
+      closeDraft = initial;
+      const rejected = await invoke(action, audio, params, audio, true, audio);
+      assert.equal(rejected.body.ok, false);
+      assert.equal(closeDraft, initial);
+    }
+    closeDraft = null;
+    const explicit = `OP ID 103: ${audio}`;
+    const missing = await invoke(action, explicit, { ...legacy(explicit), id_orden: 103 }, explicit, true, explicit);
+    assert.equal(missing.body.ok, false);
+    assert.equal(closeDraft, null);
+  } finally {
+    lastWorkflowAction = null;
+    closeLotOptions = null;
     closeDraft = null;
   }
 });
