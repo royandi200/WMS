@@ -292,6 +292,57 @@ test('la elección ordinal de BBC usa las opciones vigentes y completa solo la r
   assert.equal(db.writes.length, 1);
 });
 
+test('la corrección de cantidad por alias conserva el lote de la única partida registrada', async () => {
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3, lote: 'TPGG-2610-A',
+    ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|3|TPGG-2610-A|B11' };
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló',
+    wasteClassified: true, location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft,
+    stockLocations: { 'TPGG-2610-A': 'B11' }, ...extra });
+  const db = makeDb();
+  const intention = 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA';
+  const evidence = 'De las tres que te dije, en realidad solo usé dos';
+  const audio = `Volví a contar las tapas que usé de reemplazo. ${evidence}. Todo lo demás queda igual.`;
+  const send = ({ rawText = audio, literal = rawText === audio ? evidence : rawText, amount = 2,
+    fields = {}, connection = db, nested = false, intent = intention } = {}) => {
+    const data = { intencion: intent, producto: 'tapas', cantidad: amount, evidencia: literal, ...fields };
+    return advanceCloseGuide({ db: connection, userId: 7, implicitContext: true, rawText,
+      params: nested ? { reporte_cierre: { reposicion: data } } : { avance_materiales: data } });
+  };
+  for (const rawText of ['Para las tapas no usé dos; usé tres.', 'Creo que usé dos tapas.',
+    'No sé si repuse dos o tres tapas.', 'Usé dos o tres tapas.', 'Fueron dos gramos de tapas.',
+    'Había dicho cinco tapas, pero usé dos.']) {
+    await assert.rejects(send({ rawText }), /cantidad nueva/u, rawText);
+  }
+  await assert.rejects(send({ amount: 3 }), /cantidad nueva/u);
+  await assert.rejects(send({ literal: 'De las tres que te dije' }), /cantidad nueva/u);
+  await assert.rejects(send({ fields: { lote: 'OTRO', ubicacion: 'B12' } }), /datos de la reposición/u);
+  const multiple = makeDb({ ...initialDraft, materials: [line, { ...line, lote: 'OTRO' }] });
+  await assert.rejects(send({ connection: multiple }), /más de una reposición/u);
+  assert.equal(multiple.writes.length, 0);
+  const pending = makeDb({ ...initialDraft, materialPending: { ...line, lote: null } });
+  await assert.rejects(send({ connection: pending }), /más de una reposición/u);
+  assert.equal(pending.writes.length, 0);
+  const unavailable = makeDb(initialDraft, { stockAvailable: 1 });
+  await assert.rejects(send({ connection: unavailable }), /Conservé la cantidad, el lote y la ubicación/u);
+  assert.equal(unavailable.writes.length, 0);
+  assert.equal(db.writes.length, 0);
+
+  for (const intent of [intention, 'CORREGIR_REPOSICION_PENDIENTE']) {
+    const connection = makeDb();
+    const result = await send({ connection, intent, nested: intent !== intention });
+    assert.equal(result.materialIntent, intention);
+    assert.deepEqual(result.draft.materials, [{ ...line, cantidad: 2, validatedLotKey: '00001-TPBI|2|TPGG-2610-A|B11' }]);
+    assert.equal(result.draft.conforming, 18);
+    assert.equal(result.draft.waste, 2);
+    assert.equal(result.draft.location, 'C2');
+    assert.equal(result.draft.reviewShown, true);
+    assert.equal(result.params, undefined);
+    assert.equal(connection.writes.length, 1);
+    assert.match(connection.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+  }
+});
+
 test('sí repuso pero no recuerda el lote: el contrato anterior no vuelve a preguntar si repuso', async () => {
   const db = fakeDb({ orderId: 103, planned: 10, initialDraft: pendingDecisionDraft() });
   const base = { db, userId: 7, params: { avance_materiales: { confirmacion_reposicion: true } } };

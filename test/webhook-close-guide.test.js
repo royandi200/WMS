@@ -351,6 +351,35 @@ test('la elección por audio que llega desde BBC se aplica solo a la lista vigen
   }
 });
 
+test('la corrección de tres a dos tapas por alias llega al borrador sin tocar inventario', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'De las tres que te dije, en realidad solo usé dos';
+  const phrase = `Volví a contar las tapas que usé de reemplazo. ${evidence}. Todo lo demás queda igual.`;
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 3,
+    lote: 'LOTE-TAPAS', ubicacion: 'A8', motivo: 'ruptura', validatedLotKey: '00001-TPBI|3|LOTE-TAPAS|A8' };
+  const before = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  closeDraft = JSON.stringify(before);
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const params = { reporte_cierre: { reposicion: { intencion: 'CORREGIR_REPOSICION_PENDIENTE',
+      producto: 'tapas', cantidad: 2, evidencia: evidence } } };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+    const res = await invoke(action, phrase, params, phrase, false, phrase, { body: { info, kw: 'g0m@s' } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA');
+    assert.equal(res.body.context.close_material_recovery, 'registered-replacement-quantity');
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.deepEqual(JSON.parse(closeDraft), { ...before, materials: [{ ...line, cantidad: 2,
+      validatedLotKey: '00001-TPBI|2|LOTE-TAPAS|A8' }] });
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('log 23596: corregir una reposición sin partida cambia la cantidad y conserva el filtro A18', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'al final cambié una sola tapa, no dos';

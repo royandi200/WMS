@@ -1757,6 +1757,60 @@ async function correctPendingReplacementQuantity(db, draft, order, rawText, adva
   await startLotChoice(db, draft, order, 'pending', null, location);
 }
 
+function spokenReplacementCounts(text) {
+  return [...text.matchAll(new RegExp(`(?<![a-z0-9_-])${NUMBER}(?![a-z0-9_-])`, 'gu'))]
+    .filter(match => !/\b(?:no|ni)\s+(?:(?:son|eran|fueron|use|repuse)\s+)?$/u.test(text.slice(0, match.index)))
+    .map(match => ({ amount: quantity(match[1]), unit: /^\s+(g|gr|gramos?|kg|kilos?|und|uds?|unidades?)\b/u
+      .exec(text.slice(match.index + match[0].length))?.[1] }));
+}
+
+function groundedRegisteredReplacementQuantity(rawText, evidence, amount, line) {
+  const raw = normalize(rawText);
+  if (/[?¿]/u.test(raw) || hasUncertainReplacementQuantity(raw)
+    || /\b(?:creo que|tal vez|quizas?|puede que|aproximadamente|no se si|no estoy segur[oa]|no recuerdo cuantas?)\b/u.test(raw)) return false;
+  const stated = spokenReplacementCounts(raw);
+  const contrast = /\b(?:pero|en realidad|al final|ahora|lo correcto es)\b|\bde\s+\d+(?:[.,]\d+)?\s+a\s+/gu;
+  const decisive = [...raw.matchAll(contrast)].map(match => spokenReplacementCounts(raw.slice(match.index + match[0].length)))
+    .filter(counts => counts.length).at(-1) || stated;
+  if (!decisive.length || decisive.some(count => count.amount !== amount)
+    || !spokenReplacementCounts(normalize(evidence)).some(count => count.amount === amount)) return false;
+  // An earlier number is allowed only as the old count, not as a second correction.
+  if (amount !== Number(line.cantidad) && stated.some(count => count.amount !== amount && count.amount !== Number(line.cantidad))) return false;
+  const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(line.unidad));
+  return decisive.every(({ unit }) => !unit || (grams ? /^(?:g|gr|gramos?)$/u : /^(?:und|uds?|unidades?)$/u).test(unit));
+}
+
+async function correctRegisteredReplacementQuantity(db, draft, order, rawText, advance, evidence) {
+  const lines = draft.materials || [];
+  if (!lines.length) throw guideError('No hay una reposición registrada para corregir. No cambié el borrador.');
+  const data = structuredMaterialData(rawText, advance, rawText);
+  const inProgress = [draft.materialPending, ...(draft.materialQueue || [])].filter(Boolean);
+  const skus = new Set([...lines, ...inProgress].map(item => item.sku));
+  const materials = (await orderMaterials(db, order.id)).filter(item => skus.has(item.sku));
+  if (!materials.length) throw guideError('No hay insumos de esa OP para corregir. No cambié el borrador.');
+  const product = await resolveProductReference(db, data.producto, {
+    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
+  });
+  const matching = lines.filter(item => item.sku === product.siigo_code);
+  if (matching.length > 1 || (matching.length && inProgress.some(item => item.sku === product.siigo_code))) {
+    throw guideError('Hay más de una reposición de ese insumo. Indica cuál partida quieres corregir; no cambié el borrador.');
+  }
+  const [line] = matching;
+  if (!line?.lote || (draft.materialChoice?.target === 'existing' && lines[draft.materialChoice.index] === line)) {
+    throw guideError('No hay una partida única con lote verificado para ese insumo. Revisa el borrador antes de corregirla.');
+  }
+  const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(line.unidad));
+  if (data.cantidad == null || data.cantidad > 999999999 || (!grams && !Number.isSafeInteger(data.cantidad))
+    || !groundedRegisteredReplacementQuantity(rawText, evidence, data.cantidad, line)) {
+    throw guideError(`¿Cuál es la cantidad nueva de esa partida en ${line.unidad || 'und'}? No cambié el borrador.`);
+  }
+  const candidate = { ...line, cantidad: data.cantidad };
+  const error = await validateReplacementLot(db, materials.find(item => item.sku === line.sku), candidate);
+  if (error) throw guideError(`${error} Conservé la cantidad, el lote y la ubicación anteriores.`);
+  line.cantidad = candidate.cantidad;
+  line.validatedLotKey = candidate.validatedLotKey;
+}
+
 async function holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence) {
   const pending = draft.materialPending;
   if (!pending?.sku || (pending.cantidad == null && !pending.quantityNeedsVerification)
@@ -1845,6 +1899,7 @@ async function structuredCloseMaterialIntent(input) {
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
   const correctsPending = advance.intencion === 'CORREGIR_REPOSICION_PENDIENTE';
+  const correctsRegistered = advance.intencion === 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA';
   const selectsLot = advance.intencion === 'ELEGIR_LOTE_REPOSICION';
   const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
@@ -1852,10 +1907,13 @@ async function structuredCloseMaterialIntent(input) {
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
   const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
+  if (correctsRegistered && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
+    throw guideError('Corrige solo la cantidad de esa reposición. No cambié el borrador.');
+  }
   if (selectsLot && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
   }
@@ -1868,7 +1926,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
-      : correctsPending ? ['producto', 'cantidad'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
+      : correctsPending || correctsRegistered ? ['producto', 'cantidad'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
         : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
@@ -1891,7 +1949,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !correctsPending && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
@@ -1906,6 +1964,8 @@ async function structuredCloseMaterialIntent(input) {
       waste: null, reason: null, location: null, materials: [], materialsAnswered: false, reviewShown: false });
     let recoveredOriginDiscard = false;
     let recoveredOriginVerified = false;
+    const registeredQuantity = correctsRegistered || (correctsPending && !draft.materialPending
+      && draft.materials?.length > 0 && !(report && Object.hasOwn(report, 'terminado')) && !mixed && !input.recoveredEnvelope);
     if (draft.materialPending?.quantityNeedsVerification
       && (reportsDamage || reportsReplacement || reportsNone || searchesLots || decidesReplacement)) {
       throw guideError('Primero indícame cuántas unidades repusiste después de comprobar la cantidad. No seleccioné lote.');
@@ -1940,6 +2000,8 @@ async function structuredCloseMaterialIntent(input) {
       }
     } else if (decidesReplacement) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
+    } else if (registeredQuantity) {
+      await correctRegisteredReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (correctsPending) {
       await correctPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (selectsLot) {
@@ -1995,14 +2057,16 @@ async function structuredCloseMaterialIntent(input) {
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
     }
-    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot) && completeCloseDraft(draft);
+    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
     return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
       ...(recoveredOriginDiscard ? { materialDraftRecovery: 'negated-lot-origin' }
         : recoveredOriginVerified ? { materialDraftRecovery: 'verified-new-lot-origin' }
+        : registeredQuantity && correctsPending ? { materialDraftRecovery: 'registered-replacement-quantity' }
         : recovered || mixed ? { materialDraftRecovery: recovered ? 'mixed-lot-lookup' : 'material-fields' } : {}),
-      materialIntent: recoveredOriginDiscard ? 'DESCARTAR_ORIGEN_REPOSICION' : advance.intencion,
+      materialIntent: recoveredOriginDiscard ? 'DESCARTAR_ORIGEN_REPOSICION'
+        : registeredQuantity ? 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA' : advance.intencion,
       ...(report ? { closeReport: true } : {}) };
   } catch (error) {
     await db.rollback().catch(() => {});
