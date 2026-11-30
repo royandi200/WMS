@@ -534,6 +534,33 @@ function groundedLocationHint(text, value) {
   return mentioned.includes(normalize(code)) ? code.toUpperCase() : null;
 }
 
+const SPOKEN_RACK_NUMBER = Object.keys(NUMBER_WORDS)
+  .filter(word => !['cero', 'ninguna', 'ninguno', 'una', 'un'].includes(word)).join('|');
+
+function groundedSpokenMaterialOrigin(evidence, value) {
+  const code = normalize(value);
+  if (!/^[a-z][1-9]\d*$/u.test(code)) return null;
+  const text = normalize(evidence);
+  const spokenRack = `([a-z])\\s+(${SPOKEN_RACK_NUMBER})(?![a-z0-9_-])`;
+  const origin = new RegExp(`\\b(?:de|desde)\\s+(?:la\\s+)?(?:ubicacion\\s+)?${spokenRack}`, 'gu');
+  const origins = [...text.matchAll(origin)];
+  const matches = ([, letter, word]) => letter + NUMBER_WORDS[word] === code;
+  if (origins.length !== 1 || !matches(origins[0])) return null;
+  const otherCodes = text.match(/(?<![a-z0-9_-])[a-z]\s*\d+(?![a-z0-9_-])/gu) || [];
+  if (otherCodes.some(candidate => candidate.replace(/\s+/gu, '') !== code)) return null;
+  const alternatives = new RegExp(`\\b(?:o|u|y)\\s+(?:la\\s+)?${spokenRack}`, 'gu');
+  if ([...text.matchAll(alternatives)].some(candidate => !matches(candidate))) return null;
+
+  const [source] = origins[0];
+  const before = text.slice(0, origins[0].index).split(/[.,;!?]+|\bpero\b/u).at(-1);
+  const after = text.slice(origins[0].index + source.length);
+  // The location is an asserted origin, not a guess, a rejected origin or a quantity.
+  const uncertain = /\b(?:creo|me parece|tal vez|quizas?|posiblemente|probablemente|a lo mejor|puede que|no (?:se|recuerdo|estoy segur[oa]|tengo clar[oa])\s+(?:si|de donde|donde|el origen|la ubicacion))\b/u;
+  if (/\b(?:no|descart[eo])\b/u.test(before) || uncertain.test(text)
+    || /^\s*(?:[,;]\s*)?(?:[ou]|no(?!\s+(?:se|recuerdo|vi|mire|anote)\b)|unidades?|tapas?|tarros?|gramos?|kilos?)\b/u.test(after)) return null;
+  return code.toUpperCase();
+}
+
 function groundedLookupLocation(evidence, value) {
   const exact = groundedLocationHint(evidence, value);
   if (exact) return exact;
@@ -1608,7 +1635,7 @@ function validateFinishedReportEvidence(rawText, data) {
   }
 }
 
-function structuredMaterialData(rawText, data, evidence) {
+function structuredMaterialData(rawText, data, evidence, { allowSpokenOrigin = false } = {}) {
   assertDraftEvidence(rawText, evidence);
   const words = value => normalize(value).replace(/[^a-z0-9-]+/gu, ' ').trim();
   const mentions = value => words(value) && (' ' + words(evidence) + ' ').includes(' ' + words(value) + ' ');
@@ -1623,9 +1650,12 @@ function structuredMaterialData(rawText, data, evidence) {
   if (cause && !mentions(cause)) throw guideError('Indica la causa concreta para ese insumo.');
   const lote = data.lote == null ? null : groundedLotHint(evidence, data.lote);
   if (data.lote != null && !lote) throw guideError('Indica el lote que viste físicamente o pide ver los lotes disponibles.');
-  const ubicacion = data.ubicacion == null ? null : groundedLocationHint(evidence, data.ubicacion);
+  const exactLocation = data.ubicacion == null ? null : groundedLocationHint(evidence, data.ubicacion);
+  const spokenOrigin = !exactLocation && allowSpokenOrigin && data.lote == null && data.ubicacion != null
+    ? groundedSpokenMaterialOrigin(evidence, data.ubicacion) : null;
+  const ubicacion = exactLocation || spokenOrigin;
   if (data.ubicacion != null && !ubicacion) throw guideError('Indica la ubicación real de donde tomaste el insumo.');
-  return { producto, cantidad, motivo: cleanMaterialCause(cause), lote, ubicacion };
+  return { producto, cantidad, motivo: cleanMaterialCause(cause), lote, ubicacion, spokenOrigin };
 }
 
 async function decideDamagedMaterialReplacement(db, draft, order, advance, evidence) {
@@ -1823,7 +1853,7 @@ async function structuredCloseMaterialIntent(input) {
       checkDraftFields(item, ['producto', 'cantidad', 'motivo', 'lote', 'ubicacion', 'evidencia'],
         'Indica la evidencia de cada insumo repuesto.');
       if (noReplacements(item.evidencia)) throw guideError('Identifica solo los insumos que sí repusiste.');
-      return structuredMaterialData(rawText, item, item.evidencia);
+      return structuredMaterialData(rawText, item, item.evidencia, { allowSpokenOrigin: true });
     });
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
@@ -1861,7 +1891,12 @@ async function structuredCloseMaterialIntent(input) {
         throw guideError('Indica el número entero de unidades dañadas.');
       }
     } else if (reportsReplacement) {
-      await stageReportedMaterials(db, draft, order, items, await orderMaterials(db, order.id));
+      const verifiedItems = [];
+      for (const { spokenOrigin, ...item } of items) {
+        if (spokenOrigin) item.ubicacion = await validateActiveCloseLocation(db, spokenOrigin);
+        verifiedItems.push(item);
+      }
+      await stageReportedMaterials(db, draft, order, verifiedItems, await orderMaterials(db, order.id));
       promoteQueuedMaterial(draft);
       await validateDraftReplacementLots(db, draft, order);
       draft.materialChoice = null;

@@ -21,7 +21,7 @@ test('distingue un conteo conforme dudoso de una corrección o una duda sobre el
 function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   invalidLots = [], stockAvailable = 100, replacementOptions = null, withGomas = false,
   withTarros = false,
-  stockLocations = {} } = {}) {
+  stockLocations = {}, inactiveLocations = [] } = {}) {
   let stored = initialDraft;
   let freeStock = stockAvailable;
   const writes = [];
@@ -59,7 +59,10 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
         sku: '00102-PTASH60', producto: 'ASHWAGANDHA X 60',
       }]];
       if (sql.includes('FROM producto_ubicaciones')) return [[{ codigo: 'C2' }]];
-      if (sql.includes('FROM ubicaciones u JOIN bodegas b')) return [[{ codigo: String(params[0]).toUpperCase() }]];
+      if (sql.includes('FROM ubicaciones u JOIN bodegas b')) {
+        const codigo = String(params[0]).toUpperCase();
+        return [inactiveLocations.includes(codigo) ? [] : [{ codigo }]];
+      }
       if (sql.includes('FROM produccion_materiales pm JOIN productos')) return [[{
         producto_id: 6, unidad: 'und', sku: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO',
       }, { producto_id: 17, unidad: 'und', sku: '00017-ETASH60', nombre: 'ETIQUETA ASHWAGANDHA' },
@@ -171,6 +174,55 @@ test('una reposición interpretada por el LLM admite una frase indirecta y no in
   assert.equal(result.draft.materialChoice.ubicacion, 'A8');
   assert.equal(result.draft.reviewShown, false);
   assert.match(result.message, /Elige el lote que verificaste físicamente/u);
+});
+
+test('la reposición sin lote acepta B once como B11 solo si el origen es claro y está activo', async () => {
+  const initialDraft = {
+    orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló', wasteClassified: true, location: 'C2',
+    materials: [], materialsAnswered: false, reviewShown: false,
+  };
+  const replacementOptions = [
+    { lote: 'TAPAS-B11', ubicacion: 'B11', disponible: 20 },
+    { lote: 'TAPAS-B12', ubicacion: 'B12', disponible: 20 },
+  ];
+  const db = fakeDb({ orderId: 113, planned: 20, initialDraft, replacementOptions });
+  const audio = 'Me tocó sacar tres tapas más de la B once porque se rajaron al apretarlas. El número del lote no lo alcancé a mirar.';
+  const send = (rawText, ubicacion = 'B11', connection = db) => advanceCloseGuide({
+    db: connection, userId: 7, implicitContext: true, rawText, params: { reporte_cierre: {
+      reposicion: { intencion: 'REGISTRAR_REPOSICION', items: [{ producto: 'tapas', cantidad: 3,
+        ubicacion, evidencia: rawText, ...(rawText === audio ? { motivo: 'se rajaron al apretarlas' } : {}) }] },
+    } },
+  });
+  for (const phrase of [
+    'Saqué tres tapas, pero no de la B once.',
+    'Saqué tres tapas de la B once o la B doce, no recuerdo.',
+    'Saqué tres tapas de la B once y la B doce.',
+    'Saqué tres tapas de la B once o de B12.',
+    'Creo que saqué tres tapas de la B once.',
+    'Saqué tres tapas de la B once, pero no sé si fue de ahí.',
+    'Saqué tres tapas y la etiqueta dice B once.',
+  ]) await assert.rejects(send(phrase), /ubicación real/u, phrase);
+  await assert.rejects(send(audio, 'B12'), /ubicación real/u);
+  assert.equal(db.writes.length, 0);
+  const inactive = fakeDb({ orderId: 113, planned: 20, initialDraft, replacementOptions, inactiveLocations: ['B11'] });
+  await assert.rejects(send(audio, 'B11', inactive), /B11 no existe o no está activa/u);
+  assert.equal(inactive.writes.length, 0);
+
+  const result = await send(audio);
+  assert.equal(result.draft.materialPending.ubicacion, 'B11');
+  assert.equal(result.draft.materialPending.cantidad, 3);
+  assert.equal(result.draft.materialPending.motivo, 'se rajaron al apretarlas');
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.location, 'C2');
+  assert.equal(result.draft.conforming, 18);
+  assert.equal(result.draft.waste, 2);
+  assert.deepEqual(result.draft.materials, []);
+  assert.equal(result.draft.reviewShown, false);
+  assert.match(result.message, /TAPAS-B11/u);
+  assert.doesNotMatch(result.message, /TAPAS-B12|confirmo cierre/u);
+  assert.equal(result.params, undefined);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
 });
 
 function pendingDecisionDraft(materials = []) {
