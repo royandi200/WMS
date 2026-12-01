@@ -138,6 +138,46 @@ async function invoke(action, text, params = {}, transportText = text, serialize
   return res;
 }
 
+test('el webhook quita solo la partida indicada y luego acepta una nueva declaración sin reposiciones', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 1, lote: 'LOTE-TAPA', ubicacion: 'B11', motivo: 'rosca' };
+  const initial = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [line], materialsAnswered: true, reviewShown: true };
+  closeDraft = JSON.stringify(initial);
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const evidencia = 'Retira la partida uno de las tapas del borrador de cierre';
+    const phrase = `${evidencia}. Esa reposición no ocurrió.`;
+    const params = { editar_borrador: true, evidencia,
+      avance_cierre: { material: { partida: 1, producto: 'tapas', eliminar: true } } };
+    const removed = await invoke(action, phrase, params, phrase, true, phrase);
+    assert.equal(removed.body.ok, true, removed.body.message);
+    assert.equal(removed.body.context.close_material_intent, 'QUITAR_REPOSICION_REGISTRADA');
+    assert.equal(removed.body.context.inventory_changed, false);
+    const { removedMaterialRequests, ...draft } = JSON.parse(closeDraft);
+    assert.equal(removedMaterialRequests.length, 1);
+    assert.deepEqual(draft, { ...initial, materials: [], materialsAnswered: false, reviewShown: false });
+
+    const finished = 'Quedaron 10 unidades conformes, cero no conformes, en D3';
+    const res = await invoke(action, `${finished}. No repuse materiales.`, { reporte_cierre: {
+      terminado: { conformes: 10, merma_pt: 0, ubicacion_pt: 'D3', evidencia: finished },
+      reposicion: { intencion: 'SIN_REPOSICION', evidencia: 'No repuse materiales' },
+    } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.inventory_changed, false);
+    const edited = JSON.parse(closeDraft);
+    assert.equal(edited.conforming, 10);
+    assert.equal(edited.waste, 0);
+    assert.equal(edited.location, 'D3');
+    assert.deepEqual(edited.materials, []);
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE|DELETE FROM) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('consultar el borrador por OP ID retoma el contexto sin modificar el borrador ni el inventario', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const phrase = 'Muéstrame el borrador de cierre de la OP ID 103';

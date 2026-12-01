@@ -105,6 +105,40 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   };
 }
 
+test('quitar una partida explícita modifica solo el borrador y no se reaplica a una partida renumerada', async () => {
+  const first = { sku: '00001-TPBI', producto: 'Tapas', cantidad: 1, unidad: 'und', lote: 'TPBI-1', ubicacion: 'B11', motivo: 'rosca' };
+  const other = { sku: '00035-LNTP60', producto: 'Liner', cantidad: 2, unidad: 'und', lote: 'LINER-2', ubicacion: 'A14', motivo: 'ruptura' };
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, wasteClassified: true, reason: 'la tapa no selló',
+    location: 'C2', materials: [first, other], materialsAnswered: true, reviewShown: true };
+  const db = fakeDb({ orderId: 113, planned: 20, initialDraft });
+  const text = 'Quita la partida 1 de las tapas del borrador de cierre. Esa reposición no ocurrió.';
+  const send = ({ rawText = text, evidencia = rawText, edit = { partida: 1, eliminar: true }, fields = {} } = {}) =>
+    advanceCloseGuide({ db, userId: 7, rawText, implicitContext: true, params: { editar_borrador: true, evidencia,
+      avance_cierre: { material: edit, ...fields } } });
+  for (const rawText of ['No quites la partida 1.', '¿Puedo quitar la partida 1?', 'Elimina la partida 1 y 2.',
+    'No repuse materiales en la partida 1.', 'Cambia la cantidad de la partida 1.', 'Quita el lote de la partida 1.']) {
+    await assert.rejects(send({ rawText }), /Indica explícitamente/u, rawText);
+  }
+  await assert.rejects(send({ edit: { partida: 2, eliminar: true } }), /Indica explícitamente/u);
+  await assert.rejects(send({ fields: { conformes: 20 } }), /en un mensaje separado/u);
+  await assert.rejects(send({ edit: { partida: 1, eliminar: true, cantidad: 0 } }), /Indica explícitamente/u);
+  await assert.rejects(send({ rawText: 'Retira la partida 1 de los liners.',
+    edit: { partida: 1, producto: 'liners', eliminar: true } }), /no coincide/u);
+  assert.equal(db.writes.length, 0);
+
+  const removed = await send();
+  assert.equal(removed.materialIntent, 'QUITAR_REPOSICION_REGISTRADA');
+  assert.match(removed.message, /Quité la partida 1/u);
+  assert.deepEqual(removed.draft.materials, [other]);
+  assert.equal(removed.draft.conforming, 18);
+  assert.equal(removed.draft.waste, 2);
+  assert.equal(removed.draft.location, 'C2');
+  assert.equal(removed.params, undefined);
+  await assert.rejects(send(), /ya quitó una partida/u);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+});
+
 test('consultar un borrador por ID solo muestra el borrador vigente del mismo operador', async () => {
   const initialDraft = { orderId: 113, conforming: 17, waste: 2, reason: 'la tapa no selló',
     wasteClassified: true, location: 'C2', materials: [], materialsAnswered: true, reviewShown: true };

@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { explicitReferences, referenceKey } = require('./production-order-reference');
 const { recentOrderContext } = require('./production-waste-guide');
 const { resolveProductReference } = require('./product-references');
@@ -1641,6 +1642,49 @@ async function closeDraftForEdit({ db, userId, rawText, params, implicitContext 
   return prior;
 }
 
+function assertCloseMaterialRemoval(rawText, evidence, material) {
+  const error = 'Indica explícitamente qué partida quieres quitar del borrador; no se modificó nada.';
+  checkDraftFields(material, ['partida', 'producto', 'eliminar'], error);
+  if (material.eliminar !== true || !Number.isSafeInteger(material.partida) || material.partida < 1) throw guideError(error);
+  const removal = /\b(?:quit\w*|elimin\w*|retir\w*|borr\w*|descart\w*|sac\w*|anul\w*)\s+(?:(?:la|el|esa|ese)\s+)?(?:partida|fila|renglon)\b/u;
+  for (const value of [rawText, evidence]) {
+    const text = normalize(value);
+    const match = removal.exec(text);
+    const references = [...text.matchAll(new RegExp(`\\b(?:partida|fila|renglon)\\s*(?:numero\\s+)?#?\\s*${NUMBER}\\b`, 'gu'))];
+    if (!match || /[?¿]/u.test(text) || /\b(?:no|ni|nunca|quiza|quizas|tal vez|puede que)\b/u.test(text.slice(0, match.index))
+      || references.length !== 1 || quantity(references[0][1]) !== material.partida
+      || new RegExp(`^\\s*[,;]?\\s*(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?${NUMBER}\\b`, 'u')
+        .test(text.slice(references[0].index + references[0][0].length))) throw guideError(error);
+  }
+}
+
+async function removeRegisteredCloseMaterial(db, draft, prior, order, edit, rawText) {
+  const index = edit.partida - 1;
+  const fingerprint = createHash('sha256').update(normalize(rawText).replace(/[.!]+$/u, '')).digest('hex');
+  const handled = draft.removedMaterialRequests || [];
+  if (handled.includes(fingerprint)) {
+    throw guideError('Esa solicitud ya quitó una partida. Revisa el resumen antes de quitar otra; no hice más cambios.');
+  }
+  const line = draft.materials?.[index];
+  if (!line || JSON.stringify(line) !== JSON.stringify(prior.materials?.[index])) {
+    throw guideError('Esa partida ya no figura igual en el borrador. Revisa el resumen; no se modificó nada.');
+  }
+  if (Object.hasOwn(edit, 'producto')) {
+    const { producto } = structuredMaterialData(rawText, { producto: edit.producto }, rawText);
+    const materials = await orderMaterials(db, order.id);
+    if (!materials.length) throw guideError('La OP no tiene insumos registrados. No cambié el borrador.');
+    const product = await resolveProductReference(db, producto, {
+      productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
+    });
+    if (product.siigo_code !== line.sku) throw guideError('El insumo indicado no coincide con esa partida. No cambié el borrador.');
+  }
+  draft.materials.splice(index, 1);
+  if (!draft.materials.length) draft.materialsAnswered = false;
+  if (draft.materialChoice?.target === 'existing') draft.materialChoice = null;
+  draft.removedMaterialRequests = [...handled.slice(-19), fingerprint];
+  return `Quité la partida ${edit.partida} de *${line.producto || line.sku}* solo del borrador. No se modificó inventario.`;
+}
+
 async function recoverMaterialDraft(input, prior, reason, advance = {}) {
   // A rescued edit cannot confirm a close. The normal material guide checks
   // optional material hints against the operator's literal message.
@@ -2239,6 +2283,11 @@ async function editCloseDraft(input) {
   const edit = params.avance_cierre;
   checkDraftFields(edit, ['conformes', 'merma_pt', 'motivo_merma_pt', 'ubicacion_pt', 'material'],
     'Indica la cantidad, merma, ubicación o partida de insumo que quieres corregir.');
+  const removesMaterial = edit.material && Object.hasOwn(edit.material, 'eliminar');
+  if (removesMaterial) {
+    checkDraftFields(edit, ['material'], 'Quita la partida en un mensaje separado para no mezclarla con otros cambios.');
+    assertCloseMaterialRemoval(rawText, params.evidencia, edit.material);
+  }
   const prior = await closeDraftForEdit(input);
   const damage = (Object.hasOwn(edit, 'merma_pt') || Object.hasOwn(edit, 'motivo_merma_pt')) && materialLossCandidate(rawText);
   if (damage && !explicitFinishedWaste(rawText)
@@ -2267,18 +2316,24 @@ async function editCloseDraft(input) {
       throw guideError('Cambió el borrador de cierre. Revisa el resumen antes de corregirlo.');
     }
     const draft = structuredClone(current);
-    applyFinishedCloseEdit(draft, edit);
-    await validateCloseFields(db, order, draft);
-    if (Object.hasOwn(edit, 'material')) {
-      await editCloseMaterial(db, order, draft, edit.material);
-      await validateDraftReplacementLots(db, draft, order);
-      if (draft.lotValidationMessage) throw guideError(draft.lotValidationMessage);
+    let prefix;
+    if (removesMaterial) {
+      prefix = await removeRegisteredCloseMaterial(db, draft, prior, order, edit.material, rawText);
+    } else {
+      applyFinishedCloseEdit(draft, edit);
+      await validateCloseFields(db, order, draft);
+      if (Object.hasOwn(edit, 'material')) {
+        await editCloseMaterial(db, order, draft, edit.material);
+        await validateDraftReplacementLots(db, draft, order);
+        if (draft.lotValidationMessage) throw guideError(draft.lotValidationMessage);
+      }
     }
     draft.reviewShown = completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
     const summary = guideSummary(order, draft, draft.suggestedLocation);
-    return { message: summary, draft };
+    return { message: prefix ? `${prefix}\n\n${summary}` : summary, draft,
+      ...(removesMaterial ? { materialIntent: 'QUITAR_REPOSICION_REGISTRADA' } : {}) };
   } catch (error) {
     await db.rollback().catch(() => {});
     throw error;
