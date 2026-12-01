@@ -136,7 +136,30 @@ async function resolveBox(db, boxes, term) {
   }
 }
 
+async function dispatchPicking(db, draft) {
+  const [rows] = await db.execute(draft.type === 'MAQUILA_3Q'
+    ? `SELECT p.siigo_code AS sku, p.nombre AS producto, p.unit_label AS unidad,
+              mei.cantidad, mml.lote, u.codigo AS ubicacion
+         FROM maquila_envio_items mei
+         JOIN maquila_material_lotes mml ON mml.id = mei.maquila_material_lote_id
+         JOIN maquila_materiales mm ON mm.id = mml.maquila_material_id
+         JOIN productos p ON p.id = mm.producto_id
+         LEFT JOIN ubicaciones u ON u.id = mml.ubicacion_origen_id
+        WHERE mei.maquila_envio_id = ?
+        ORDER BY mei.id`
+    : `SELECT p.siigo_code AS sku, p.nombre AS producto, p.unit_label AS unidad,
+              di.cantidad_sol AS cantidad, di.lote, u.codigo AS ubicacion
+         FROM despacho_items di
+         JOIN productos p ON p.id = di.producto_id
+         LEFT JOIN ubicaciones u ON u.id = di.ubicacion_id
+        WHERE di.despacho_id = ?
+        ORDER BY di.id`, [draft.referenceId]);
+  if (!rows.length) throw guideError('No hay partidas alistadas para este despacho. Revisa el alistamiento antes de confirmar.');
+  return rows;
+}
+
 async function preview(db, draft) {
+  const picking = await dispatchPicking(db, draft);
   const lids = await catalog(db, 'TAPA_CAJA_MASTER');
   if (draft.lidsQuantity > 0 && lids.length !== 1) {
     throw guideError('La tapa de caja máster 00283-TPDCJM aún no está activa en el catálogo. No se confirmó el despacho.');
@@ -147,11 +170,17 @@ async function preview(db, draft) {
       quantity: draft.lidsQuantity }] : [])];
   draft.lines = await allocatePackaging(db, declarations);
   draft.reviewShown = true;
+  draft.reviewIncludesPicking = true;
   const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   const masterBoxes = draft.boxes.filter(box => /\bCAJA MASTER\b/iu.test(box.name))
     .reduce((sum, box) => sum + box.quantity, 0);
   return [
-    `📦 *Revisa el embalaje del despacho ID ${ref}*`,
+    `📦 *Revisa el despacho ID ${ref}*`,
+    '', draft.type === 'MAQUILA_3Q' ? '*Materiales alistados para 3Q*' : '*Productos alistados*',
+    ...picking.flatMap((item, index) => [
+      `${index + 1}. *${item.producto}* (${item.sku})`,
+      `   ${Number(item.cantidad)} ${item.unidad || 'und'} | lote ${item.lote || 'sin asignar'} | ubicación ${item.ubicacion || 'sin asignar'}`,
+    ]),
     '', '*Cajas declaradas*',
     ...(draft.boxes.length ? draft.boxes.map(box => `• ${box.name} (${box.sku}): ${box.quantity} und`) : ['• 0 cajas']),
     `*Tapas de caja máster*: ${draft.lidsQuantity} und`,
@@ -160,7 +189,7 @@ async function preview(db, draft) {
     ...(masterBoxes !== draft.lidsQuantity
       ? ['', `⚠️ Declaraste ${masterBoxes} caja(s) máster y ${draft.lidsQuantity} tapa(s) de caja máster. Verifica si es correcto; no ajusté ninguna cantidad automáticamente.`]
       : []),
-    '', 'Si el lote o la ubicación de alguna caja o tapa no coincide con lo que tomaste físicamente, no confirmes. Puedes corregir las cantidades o el tipo de caja antes de confirmar.',
+    '', 'Si la cantidad, el lote o la ubicación de alguna partida no coincide con lo que alistaste físicamente, no confirmes. Puedes corregir las cantidades o el tipo de caja antes de confirmar.',
     'No calculé cajas ni tapas a partir de las unidades despachadas.',
     `Si todo coincide, responde *confirmo despacho ID ${ref}*. Hasta entonces no se modifica inventario.`,
   ].join('\n');
@@ -204,7 +233,7 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   }
   const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   const confirmation = new RegExp(`^confirmo\\s+(?:el\\s+)?despacho\\s+(?:ID\\s+)?${ref}$`, 'iu').test(text);
-  if (confirmation && draft.reviewShown && draft.boxesDeclared && draft.lidsDeclared) {
+  if (confirmation && draft.reviewShown && draft.reviewIncludesPicking && draft.boxesDeclared && draft.lidsDeclared) {
     return { type: draft.type, referenceId: draft.referenceId,
       expectedQuantity: draft.expectedQuantity,
       packaging: { boxesDeclared: true, lidsDeclared: true, lines: draft.lines } };

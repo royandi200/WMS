@@ -4,8 +4,11 @@ const { advanceDispatchPackaging, pendingDispatchPackagingDraft,
   parseDeclarations } = require('../api/_lib/dispatch-packaging-guide');
 const { checkedPackaging } = require('../api/_lib/dispatch-packaging');
 
-function fixture() {
-  let saved = null;
+function fixture({ draft = null, picking = [
+  { sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '1.0000', unidad: 'und', lote: 'PT-A', ubicacion: 'B13' },
+  { sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '2.0000', unidad: 'und', lote: 'PT-B', ubicacion: 'B14' },
+] } = {}) {
+  let saved = draft;
   const boxes = [
     { id: 11, sku: '00040-CMV', name: 'CAJA MASTER VINAGRE x 24', class: 'CAJA' },
     { id: 12, sku: '00042-CMCG', name: 'CAJA MASTER CREA GUMS x 24', class: 'CAJA' },
@@ -26,6 +29,14 @@ function fixture() {
       }
       if (sql.includes('SELECT id, estado FROM despachos')) return [[{ id: 60, estado: 'picking' }]];
       if (sql.includes('SELECT id, estado FROM maquila_envios')) return [[{ id: 17, estado: 'BORRADOR' }]];
+      if (sql.includes('FROM despacho_items di')) {
+        assert.deepEqual(params, [60]);
+        return [picking];
+      }
+      if (sql.includes('FROM maquila_envio_items mei')) {
+        assert.deepEqual(params, [17]);
+        return [[{ sku: 'INSUMO-QA', producto: 'Insumo demo', cantidad: '125.5000', unidad: 'g', lote: 'MP-A', ubicacion: 'C2' }]];
+      }
       if (sql.includes('FROM despacho_embalaje_catalogo c')) {
         return [params[0] === 'CAJA' ? boxes : lids];
       }
@@ -66,6 +77,9 @@ test('un despacho Siigo exige resumen y segunda confirmación sin inferir capaci
   assert.match(review.message, /2 und/u);
   assert.match(review.message, /Tapas de caja máster\*: 1 und/u);
   assert.match(review.message, /Verifica si es correcto/u);
+  assert.match(review.message, /\*Productos alistados\*[\s\S]+Producto demo\* \(PRODUCTO-QA\)\n +1 und \| lote PT-A \| ubicación B13[\s\S]+2 und \| lote PT-B \| ubicación B14[\s\S]+\*Embalaje que se descontará al confirmar\*/u);
+  assert.match(review.message, /Si la cantidad, el lote o la ubicación de alguna partida no coincide[^.]+no confirmes/u);
+  assert.equal((review.message.match(/\*confirmo despacho ID 60\*/gu) || []).length, 1);
   const correction = await advanceDispatchPackaging({ ...base, rawText: '3 cajas' });
   assert.match(correction.message, /00040-CMV\): 3 und/u);
   const final = await advanceDispatchPackaging({ ...base, rawText: 'confirmo despacho ID 60' });
@@ -83,6 +97,7 @@ test('una salida 3Q admite cero cajas y cero tapas, pero no otro ID durante el b
   await advanceDispatchPackaging({ ...base, rawText: 'Confirma el despacho ID 3Q-17' });
   const review = await advanceDispatchPackaging({ ...base, rawText: '0 cajas y 0 tapas' });
   assert.match(review.message, /0 cajas/u);
+  assert.match(review.message, /\*Materiales alistados para 3Q\*[\s\S]+125\.5 g \| lote MP-A \| ubicación C2[\s\S]+\*Cajas declaradas\*/u);
   await assert.rejects(
     advanceDispatchPackaging({ ...base, rawText: 'confirmo despacho ID 18' }),
     /no coincide/u
@@ -90,6 +105,25 @@ test('una salida 3Q admite cero cajas y cero tapas, pero no otro ID durante el b
   const final = await advanceDispatchPackaging({ ...base, rawText: 'confirmo despacho ID 3Q-17' });
   assert.equal(final.type, 'MAQUILA_3Q');
   assert.deepEqual(final.packaging.lines, []);
+});
+
+test('un borrador anterior al resumen combinado muestra las partidas antes de poder confirmar', async () => {
+  const draft = { type: 'SIIGO', referenceId: 60, reviewShown: true,
+    boxesDeclared: true, lidsDeclared: true, lidsQuantity: 0, boxes: [], lines: [] };
+  const base = { db: fixture({ draft }), userId: 4, rawText: 'confirmo despacho ID 60' };
+  const refresh = await advanceDispatchPackaging(base);
+  assert.match(refresh.message, /Productos alistados/u);
+  assert.equal(refresh.packaging, undefined);
+  assert.deepEqual((await advanceDispatchPackaging(base)).packaging.lines, []);
+});
+
+test('sin partidas alistadas no se muestra una confirmación', async () => {
+  const base = { db: fixture({ picking: [] }), userId: 4 };
+  await advanceDispatchPackaging({ ...base, rawText: 'Confirma el despacho ID 60' });
+  const reply = await advanceDispatchPackaging({ ...base, rawText: '0 cajas y 0 tapas' });
+  assert.match(reply.message, /No hay partidas alistadas/u);
+  assert.doesNotMatch(reply.message, /\*confirmo despacho/u);
+  assert.equal(reply.draft.reviewShown, false);
 });
 
 test('puede escoger una caja sin SKU y confirmar la frase copiada, nunca un ID solo', async () => {

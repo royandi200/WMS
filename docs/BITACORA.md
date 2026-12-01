@@ -8,6 +8,7 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 
 - Despachos por WhatsApp: los casos QA con y sin embalaje están validados. El consumo usa
   los tipos existentes de Kardex y una referencia propia por despacho o remisión, sin migración.
+  También se validaron la elección de caja por número y la confirmación copiada con negrita.
 
 - 2026-11-23, continuidad de borradores de OP: una corrección posterior a la
   ventana de 45 minutos perdía cantidad, producto y destino aunque el JSON
@@ -52,9 +53,6 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
   antes en una copia de la base.
 
 ## Pendientes (en orden)
-
-- Validar en WhatsApp que la confirmación copiada con negrita funcione y que un ID solo no cierre
-  el despacho. El WMS compartido se usa para las pruebas previas a la salida en vivo.
 
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
 base (falta definir acceso a MySQL; por el dashboard solo hay listados) → c) limpiar datos QA, con lista
@@ -108,6 +106,21 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
   el ID ni saltarse el resumen, el rol o los controles de cantidad. Se prueba también la selección
   de una caja por opción numerada cuando el operario no sabe el SKU. `DSP ID 73` preparado con
   12 CreaGums de lote demo, sin descontar existencias ni operar en Siigo.
+- WhatsApp `DSP ID 73` (versión `4ad63d6`, 907 pruebas locales): «No me sé la referencia; usé una
+  caja y una tapa» mostró opciones a las 3:35:52 p. m. Bogotá (`23764`). Responder `7` mostró el
+  resumen de CreaGums en D5 y tapa en D11 sin descontar stock (3:37:07 p. m., `23766`).
+- En el mismo despacho, `id 73` no confirmó ni cambió el inventario (3:38:47 p. m., `23768`).
+  `*confirmo despacho ID 73*` sí confirmó (3:39:41 p. m., `23770`); se verificó en SQL el descuento
+  de 12 CreaGums (24 → 12), una caja (29 → 28) y una tapa (2 → 1), dos consumos de embalaje,
+  dos movimientos y dos asientos de Kardex asociados al despacho. Borrador cerrado y reserva en cero.
+- WhatsApp `DSP ID 74` (3:56:00 p. m. Bogotá, `23774`): «Lo empaqué en una caja de CreaGums y una
+  tapa» resolvió por nombre `00042-CMCG` y mostró el resumen con una caja en D5 y una tapa máster
+  `00283-TPDCJM` en D11. No pidió SKU ni número de opción. Se dejó en picking, sin consumo ni
+  asientos de embalaje; saldos de caja 28 y tapa 1, dos CreaGums de demo reservados.
+- El resumen previo a confirmar muestra primero las partidas alistadas de SIIGO o materiales
+  para 3Q, con cantidad, unidad, lote y ubicación, y luego el embalaje declarado. Una sola
+  confirmación para el resumen completo; los borradores previos muestran la revisión actualizada
+  antes de poder confirmar. 909 pruebas locales y lectura del despacho 74 sin escribir en la base.
 
 ### 2026-11-25
 - Pruebas WhatsApp (agente +57 317 3292904, tras reiniciar el bot en BBC: no respondía): selección natural
