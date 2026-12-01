@@ -312,7 +312,10 @@ test('N1-05 real webhook: partial intent never reaches dispatch; complete confir
   assert.equal(h.calls.length, 0);
   const packaging = await h.send('MODO_CHARLA', '0 cajas y 0 tapas', {});
   assert.match(packaging.mensaje, /Revisa el embalaje/u, JSON.stringify({ packaging, guideTexts: h.guideTexts, errors: h.errors }));
-  const finalized = await h.send('CONFIRMAR_DESPACHO_SIIGO', 'confirmo despacho ID 60', {});
+  const bareId = await h.send('CONFIRMAR_DESPACHO_SIIGO', '*ID 60*', {});
+  assert.match(bareId.mensaje, /No se confirmó el despacho/u);
+  assert.equal(h.calls.length, 0);
+  const finalized = await h.send('CONFIRMAR_DESPACHO_SIIGO', '*confirmo despacho ID 60*', {});
   assert.equal(finalized.ok, true, finalized.mensaje);
   assert.equal(h.calls.length, 1, JSON.stringify(h.guideTexts));
   assert.equal(h.calls[0].packaging.boxesDeclared, true);

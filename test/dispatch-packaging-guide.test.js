@@ -91,3 +91,25 @@ test('una salida 3Q admite cero cajas y cero tapas, pero no otro ID durante el b
   assert.equal(final.type, 'MAQUILA_3Q');
   assert.deepEqual(final.packaging.lines, []);
 });
+
+test('puede escoger una caja sin SKU y confirmar la frase copiada, nunca un ID solo', async () => {
+  const base = { db: fixture(), userId: 4 };
+  const advance = rawText => advanceDispatchPackaging({ ...base, rawText });
+  const first = await advance('*confirmo despacho ID 60*');
+  assert.match(first.message, /cuántas cajas/iu);
+  assert.equal(first.packaging, undefined);
+
+  const choices = await advance('Usé una caja y una tapa');
+  assert.match(choices.message, /2\. CAJA MASTER CREA GUMS/u);
+  const review = await advance('opción 2');
+  assert.match(review.message, /00042-CMCG\): 1 und/u);
+  assert.match(review.message, /Tapas de caja máster\*: 1 und/u);
+
+  for (const rawText of ['ID 60', '*ID 60*', '*confirmo despacho ID 60', '*confirmo despacho ID 60* y solo una unidad']) {
+    const response = await advance(rawText);
+    assert.equal(response.packaging, undefined);
+  }
+  await assert.rejects(advance('*confirmo despacho ID 61*'), /no coincide/u);
+  const final = await advance('*Confirmo el despacho ID 60*');
+  assert.deepEqual(final.packaging.lines.map(row => [row.sku, row.quantity]), [['00042-CMCG', 1], ['00283-TPDCJM', 1]]);
+});

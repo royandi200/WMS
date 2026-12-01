@@ -2,8 +2,14 @@ const reject = () => Object.assign(new Error(
   'No se confirmo el despacho. Solo se permite confirmar el despacho completo; revisa cantidades y confirma sin restricciones parciales. No se modifico inventario.'
 ), { status: 409 });
 
+function normalizeDispatchConfirmationText(rawText) {
+  const text = String(rawText || '').trim();
+  // WhatsApp copies bold as literal asterisks. Only unwrap the full confirmation.
+  return /^\*(confirmo\s+(?:el\s+)?despacho\s+ID\s+(?:3Q-)?\d+)\*$/iu.exec(text)?.[1] || text;
+}
+
 function dispatchConfirmationInput(rawText, params = {}) {
-  const text = String(rawText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const text = normalizeDispatchConfirmationText(rawText).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   if (!text || /[?\u00bf]/.test(text)
       || !/^(?:por favor[, ]+)?(?:confirm(?:o|a|ar)|despach(?:a|ar)|envi(?:a|ar))\b/i.test(text)
       || /\b(?:no|nunca|cancel\w*|parcial\w*|solo|solamente|unicamente|excepto|menos|resto|pendiente|exclu\w*)\b/i.test(text)
@@ -36,4 +42,4 @@ function assertDispatchQuantity(items, expectedQuantity) {
       || Math.abs(total - expectedQuantity) > 0.000001) throw reject();
 }
 
-module.exports = { dispatchConfirmationInput, assertDispatchQuantity };
+module.exports = { dispatchConfirmationInput, assertDispatchQuantity, normalizeDispatchConfirmationText };

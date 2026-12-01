@@ -1,5 +1,6 @@
 const { resolveProductReference } = require('./product-references');
 const { allocatePackaging } = require('./dispatch-packaging');
+const { normalizeDispatchConfirmationText } = require('./dispatch-confirmation-input');
 
 const NUMBER_WORDS = { cero: 0, un: 1, una: 1, uno: 1, dos: 2, tres: 3,
   cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
@@ -166,7 +167,7 @@ async function preview(db, draft) {
 }
 
 async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
-  const text = String(rawText || '').trim();
+  const text = normalizeDispatchConfirmationText(rawText);
   let draft = await pendingDispatchPackagingDraft(db, userId);
   // Una respuesta de cantidad no debe cambiar de despacho por un ID heredado
   // o inventado en los parámetros del clasificador.

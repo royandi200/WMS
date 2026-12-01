@@ -6,8 +6,8 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 
 ## Estado actual (2026-12-01)
 
-- Despachos por WhatsApp: el embalaje usa los tipos existentes de Kardex y una referencia
-  propia por despacho o remisión, sin migración. Pendiente la validación operativa de ambos casos QA.
+- Despachos por WhatsApp: los casos QA con y sin embalaje están validados. El consumo usa
+  los tipos existentes de Kardex y una referencia propia por despacho o remisión, sin migración.
 
 - 2026-11-23, continuidad de borradores de OP: una corrección posterior a la
   ventana de 45 minutos perdía cantidad, producto y destino aunque el JSON
@@ -53,8 +53,8 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 
 ## Pendientes (en orden)
 
-- Validar por WhatsApp los despachos sintéticos `DSP ID 71` (con embalaje) y `DSP ID 72`
-  (sin embalaje). El WMS compartido se usa para las pruebas previas a la salida en vivo.
+- Validar en WhatsApp que la confirmación copiada con negrita funcione y que un ID solo no cierre
+  el despacho. El WMS compartido se usa para las pruebas previas a la salida en vivo.
 
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
 base (falta definir acceso a MySQL; por el dashboard solo hay listados) → c) limpiar datos QA, con lista
@@ -96,6 +96,18 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
 - Datos QA: 3 tapas `00283-TPDCJM` en el lote `QA-EMBAL-20261201-TPDCJM`, D11, con ajuste
   en Kardex. Despachos sintéticos `71` (CreaGums) y `72` (Zenova In & Out) preparados con
   reservas de lotes demo, sin descontar existencias ni operar en Siigo.
+- WhatsApp `DSP ID 71` (1:59:16 p. m. Bogotá; evento `23750`, versión `704be28`): confirmado con
+  24 CreaGums y una caja y tapa de prueba. Kardex y movimientos registraron ambas partidas;
+  saldos de caja 30 → 29 y tapa 3 → 2. La frase copiada con asteriscos (evento `23748`)
+  solo volvió a mostrar el resumen y no movió inventario; en texto plano sí confirmó.
+- WhatsApp `DSP ID 72` (2:02:37 p. m. Bogotá; evento `23760`): confirmado con cero cajas y tapas;
+  se descontaron solo dos Zenova (24 → 22). Cajas y tapas quedaron con 29 y 2 respectivamente,
+  sin registros de embalaje en consumos, movimientos ni Kardex para esa salida. Enviar solo
+  `id 72` fue rechazado antes de la vista previa (evento `23754`), sin modificar existencias.
+- La confirmación admite una pareja de asteriscos alrededor de la frase completa, sin cambiar
+  el ID ni saltarse el resumen, el rol o los controles de cantidad. Se prueba también la selección
+  de una caja por opción numerada cuando el operario no sabe el SKU. `DSP ID 73` preparado con
+  12 CreaGums de lote demo, sin descontar existencias ni operar en Siigo.
 
 ### 2026-11-25
 - Pruebas WhatsApp (agente +57 317 3292904, tras reiniciar el bot en BBC: no respondía): selección natural

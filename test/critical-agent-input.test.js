@@ -32,6 +32,16 @@ test('N1-05: model omission cannot turn a partial request into a full dispatch',
   assert.throws(() => dispatchConfirmationInput('Confirma despacho ID 60.', { parcial: true }), e => e.status === 409);
 });
 
+test('a copied bold dispatch confirmation keeps the complete-message guards', () => {
+  assert.deepEqual(dispatchConfirmationInput('*Confirmo despacho ID 60*'), {});
+  assert.deepEqual(dispatchConfirmationInput('*Confirmo el despacho ID 3Q-17*'), {});
+  for (const text of ['ID 60', '*ID 60*', '*Confirmo despacho ID 60',
+    '*Confirmo despacho ID 60*, excepto las etiquetas', '*Confirmo despacho ID 60, solo 1 unidad*',
+    '*No confirmo despacho ID 60*']) {
+    assert.throws(() => dispatchConfirmationInput(text, { id_despacho: 60 }), error => error.status === 409);
+  }
+});
+
 const text = 'Para la recepcion OC ID 18 llegaron 5 unidades: 3 disponibles, 1 cuarentena y 1 rechazada.';
 function envelope() {
   return { kw: 'g0m@s', '@ction': 'CONFIRMAR_RECEPCION_OC', body: text,
