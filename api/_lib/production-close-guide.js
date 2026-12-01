@@ -351,9 +351,9 @@ function groundedLotSelection(text, option) {
 }
 
 function lotChoicePrompt(choice) {
-  const currentLot = choice.sameLocationOnly ? `Lote actual: *${choice.originalLot}* | ubicación: *${choice.ubicacion}*. No lo cambié.` : null;
+  const currentLot = choice.originalLot ? `Lote actual: *${choice.originalLot}* | ubicación: *${choice.originalLocation ?? choice.ubicacion ?? 'sin ubicación'}*. No lo cambié.` : null;
   if (!choice.options.length) return [
-    `No hay ${choice.sameLocationOnly ? 'otros lotes' : 'lotes'} de *${choice.producto} (${choice.sku})* con ${choice.cantidad} ${choice.unidad || 'und'} libres${choice.ubicacion ? ` en *${choice.ubicacion}*` : ''}.`,
+    `No hay ${currentLot ? 'otros lotes' : 'lotes'} de *${choice.producto} (${choice.sku})* con ${choice.cantidad} ${choice.unidad || 'und'} libres${choice.ubicacion ? ` en *${choice.ubicacion}*` : ''}.`,
     ...(currentLot ? [currentLot] : []),
     choice.target === 'existing' && choice.allowRetain
       ? 'Si conservarás el lote anterior, responde «conservar lote anterior». Si no, corrige la cantidad o ubicación, o concilia inventario antes de cerrar.'
@@ -362,7 +362,7 @@ function lotChoicePrompt(choice) {
   const start = choice.page * LOT_OPTIONS_PER_PAGE;
   const page = choice.options.slice(start, start + LOT_OPTIONS_PER_PAGE);
   const lines = [
-    `🔎 *${choice.sameLocationOnly ? 'Otros lotes' : 'Lotes disponibles'} para ${choice.producto} (${choice.sku})*`,
+    `🔎 *${currentLot ? 'Otros lotes' : 'Lotes disponibles'} para ${choice.producto} (${choice.sku})*`,
     ...(currentLot ? [currentLot] : []),
     `Reposición: ${choice.cantidad} ${choice.unidad || 'und'}. Elige el lote que verificaste físicamente:`,
     ...page.map((option, index) => `${start + index + 1}. Lote *${option.lote}* | ubicación *${option.ubicacion}* | libre ${option.disponible} ${choice.unidad || 'und'} | vence ${option.vence || 'sin fecha registrada'}`),
@@ -372,7 +372,8 @@ function lotChoicePrompt(choice) {
   ];
   if (start + LOT_OPTIONS_PER_PAGE < choice.options.length) lines.push('Di «más opciones» para ver los siguientes lotes.');
   if (choice.page > 0) lines.push('Di «opciones anteriores» para volver.');
-  lines.push(choice.sameLocationOnly
+  if (currentLot && !choice.sameLocationOnly) lines.push('Al elegir, el borrador tomará la ubicación que figura en esa opción.');
+  lines.push(currentLot
     ? 'Si ninguno coincide con la etiqueta física, no elijas por descarte. Deja el cierre pendiente y concilia inventario.'
     : 'Si no sabes el lote, dime de qué ubicación lo tomaste. No elijas uno sin verificarlo. Si no puedes identificarlo, deja el cierre pendiente y concilia inventario.');
   lines.push('El borrador no modifica inventario.');
@@ -396,7 +397,8 @@ async function availableReplacementLots(db, material, line, location = null) {
     disponible: Number(row.disponible), vence: row.vence ? String(row.vence).slice(0, 10) : null }));
 }
 
-async function startLotChoice(db, draft, order, target, index = null, requestedLocation = undefined, sameLocationOnly = false) {
+async function startLotChoice(db, draft, order, target, index = null, requestedLocation = undefined,
+  { sameLocationOnly = false, alternativesOnly = sameLocationOnly } = {}) {
   const line = target === 'pending' ? draft.materialPending : draft.materials[index];
   if (!line?.sku || line.cantidad == null || (target === 'pending' && line.discardedOrigin)) return;
   const materials = await orderMaterials(db, order.id);
@@ -404,11 +406,12 @@ async function startLotChoice(db, draft, order, target, index = null, requestedL
   if (!material) throw guideError(`${line.sku} no pertenece a OP ID ${order.id}`);
   const location = requestedLocation === undefined ? line.ubicacion || null : requestedLocation;
   const available = await availableReplacementLots(db, material, line, location);
-  const options = sameLocationOnly ? available.filter(option => normalize(option.lote) !== normalize(line.lote)) : available;
+  const options = alternativesOnly ? available.filter(option => normalize(option.lote) !== normalize(line.lote)) : available;
   draft.materialChoice = { target, index, sku: line.sku,
     producto: line.producto, cantidad: line.cantidad, unidad: line.unidad,
     ubicacion: location, allowRetain: target === 'existing' && !!line.lote,
-    options, page: 0, ...(sameLocationOnly ? { sameLocationOnly: true, originalLot: line.lote } : {}) };
+    options, page: 0, ...(alternativesOnly ? { originalLot: line.lote, originalLocation: line.ubicacion ?? null } : {}),
+    ...(sameLocationOnly ? { sameLocationOnly: true } : {}) };
 }
 
 async function applyLotChoice(db, draft, order, text) {
@@ -447,8 +450,10 @@ async function selectLotChoice(db, draft, order, number) {
     draft.lotValidationMessage = 'El material o la cantidad cambió. Pide de nuevo los lotes disponibles; no se modificó inventario.';
     return true;
   }
-  if (choice.sameLocationOnly && (choice.target !== 'existing' || line.lote !== choice.originalLot
-    || line.ubicacion !== choice.ubicacion || normalize(option.ubicacion) !== normalize(line.ubicacion)
+  const originalLocation = Object.hasOwn(choice, 'originalLocation') ? choice.originalLocation : choice.ubicacion;
+  if (choice.originalLot && (choice.target !== 'existing' || line.lote !== choice.originalLot
+    || (line.ubicacion ?? null) !== originalLocation
+    || (choice.ubicacion && normalize(option.ubicacion) !== normalize(choice.ubicacion))
     || normalize(option.lote) === normalize(line.lote))) {
     throw guideError('La partida o sus opciones cambiaron. Pide de nuevo los otros lotes; no cambié el borrador.');
   }
@@ -459,7 +464,8 @@ async function selectLotChoice(db, draft, order, number) {
   const error = await validateReplacementLot(db, material, candidate);
   if (error) {
     await startLotChoice(db, draft, order, choice.target, choice.index,
-      choice.sameLocationOnly ? choice.ubicacion : undefined, choice.sameLocationOnly);
+      choice.originalLot ? choice.ubicacion : undefined,
+      { sameLocationOnly: choice.sameLocationOnly, alternativesOnly: Boolean(choice.originalLot) });
     draft.lotValidationMessage = `${error} La opción ya no está disponible. Pide de nuevo los lotes; no se modificó inventario.`;
     return true;
   }
@@ -494,7 +500,7 @@ async function selectLotChoice(db, draft, order, number) {
   draft.materialChoice = null;
   draft.lotValidationMessage = null;
   draft.reviewShown = false;
-  if (!choice.sameLocationOnly) promoteQueuedMaterial(draft);
+  if (!choice.originalLot) promoteQueuedMaterial(draft);
   return true;
 }
 
@@ -1657,10 +1663,15 @@ function assertCloseMaterialRemoval(rawText, evidence, material) {
 
 function mentionsOnlyClosePart(text, part) {
   if (!Number.isSafeInteger(part) || part < 1) return false;
-  const references = [...text.matchAll(new RegExp(`\\b(?:partida|fila|renglon)\\s*(?:numero\\s+)?#?\\s*${NUMBER}\\b`, 'gu'))];
-  return references.length === 1 && quantity(references[0][1]) === part
-    && !new RegExp(`^\\s*[,;]?\\s*(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?${NUMBER}\\b`, 'u')
-      .test(text.slice(references[0].index + references[0][0].length));
+  const ordinals = Object.keys(LOT_ORDINALS).join('|');
+  const label = '(?:partida|fila|renglon)';
+  const references = [...text.matchAll(new RegExp(`\\b(?:${label}\\s*(?:numero\\s+)?#?\\s*${NUMBER}|(${ordinals})\\s+${label})\\b`, 'gu'))];
+  if (references.length !== 1) return false;
+  const [ref, number, ordinal] = references[0];
+  const start = references[0].index;
+  return (ordinal ? LOT_ORDINALS[ordinal] : quantity(number)) === part
+    && !new RegExp(`\\b(?:${ordinals})\\s+(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?$`, 'u').test(text.slice(0, start))
+    && !new RegExp(`^\\s*[,;]?\\s*(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?(?:${NUMBER}|${ordinals})\\b`, 'u').test(text.slice(start + ref.length));
 }
 
 async function removeRegisteredCloseMaterial(db, draft, prior, order, edit, rawText) {
@@ -1958,12 +1969,32 @@ async function completePendingReplacementReason(db, draft, prior, order, rawText
   return `Registré la causa de ${line.producto || line.sku}: ${motivo}.`;
 }
 
-async function searchRegisteredReplacementLots(db, draft, order, rawText, advance, evidence) {
-  const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
-  const { line, index } = await registeredReplacementByAlias(db, draft, order, producto);
+async function searchRegisteredReplacementLots(db, draft, prior, order, rawText, advance, evidence) {
   if (draft.materialChoice?.target === 'pending') {
     throw guideError('Primero revisa el lote de la reposición que está en curso. No cambié el borrador.');
   }
+  if (Object.hasOwn(advance, 'partida')) {
+    if (!mentionsOnlyClosePart(normalize(rawText), advance.partida) || !mentionsOnlyClosePart(normalize(evidence), advance.partida)) {
+      throw guideError('¿Para qué partida del resumen quieres ver otros lotes? No cambié el borrador.');
+    }
+    const index = advance.partida - 1;
+    const line = draft.materials?.[index];
+    if (!line?.sku || !line.lote || !(Number(line.cantidad) > 0) || JSON.stringify(line) !== JSON.stringify(prior.materials?.[index])) {
+      throw guideError('Esa partida no figura igual o no tiene lote en el borrador. Revisa el resumen; no cambié nada.');
+    }
+    let location = null;
+    if (advance.ubicacion != null) {
+      location = groundedLookupLocation(evidence, advance.ubicacion)
+        || groundedSpokenLocation(evidence, advance.ubicacion, { lookup: true });
+      if (!location || deniesLookupLocation(rawText, location)) throw guideError('Indica en qué ubicación quieres buscar. No cambié el borrador.');
+      location = await validateActiveCloseLocation(db, location);
+    }
+    await startLotChoice(db, draft, order, 'existing', index, location, { alternativesOnly: true });
+    draft.lotValidationMessage = null;
+    return;
+  }
+  const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
+  const { line, index } = await registeredReplacementByAlias(db, draft, order, producto);
   if (!line.ubicacion || !(Number(line.cantidad) > 0)) throw guideError('La partida no tiene una ubicación y cantidad verificadas. Revisa el resumen.');
   if (advance.ubicacion != null) {
     const location = groundedLookupLocation(evidence, advance.ubicacion)
@@ -1972,7 +2003,7 @@ async function searchRegisteredReplacementLots(db, draft, order, rawText, advanc
       throw guideError(`La partida está registrada en ${line.ubicacion}. Para cambiar solo el lote, pide las opciones de esa ubicación. No cambié el borrador.`);
     }
   }
-  await startLotChoice(db, draft, order, 'existing', index, line.ubicacion, true);
+  await startLotChoice(db, draft, order, 'existing', index, line.ubicacion, { sameLocationOnly: true });
   draft.lotValidationMessage = null;
 }
 
@@ -2073,7 +2104,8 @@ async function structuredCloseMaterialIntent(input) {
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
   const reportsNone = Boolean(report && advance.intencion === 'SIN_REPOSICION');
   const searchesLots = advance.intencion === 'BUSCAR_LOTES';
-  const searchesRegisteredLots = searchesLots && Object.hasOwn(advance, 'producto');
+  const searchesNumberedLots = searchesLots && Object.hasOwn(advance, 'partida');
+  const searchesRegisteredLots = searchesLots && (searchesNumberedLots || Object.hasOwn(advance, 'producto'));
   const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
   if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !correctsReason && !completesReason && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
@@ -2103,7 +2135,8 @@ async function structuredCloseMaterialIntent(input) {
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
       : correctsPending || correctsRegistered ? ['producto', 'cantidad'] : correctsReason ? ['producto', 'motivo']
         : completesReason ? ['motivo'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
-        : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesRegisteredLots ? ['ubicacion', 'producto']
+        : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesNumberedLots ? ['ubicacion', 'partida']
+          : searchesRegisteredLots ? ['ubicacion', 'producto']
           : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
     'Indica solo los datos de la reposición que el usuario acaba de mencionar.');
@@ -2206,7 +2239,7 @@ async function structuredCloseMaterialIntent(input) {
       const pendingChoice = choice?.target === 'pending' && line?.sku && !line.lote && !line.discardedOrigin
         && !line.quantityNeedsVerification && (!line.damageReport || line.replacementDecision)
         && line.sku === choice.sku && Number(line.cantidad) === Number(choice.cantidad);
-      const existingChoice = choice?.target === 'existing' && choice.sameLocationOnly === true;
+      const existingChoice = choice?.target === 'existing' && Boolean(choice.originalLot);
       if ((!pendingChoice && !existingChoice) || JSON.stringify(choice) !== JSON.stringify(prior.materialChoice)) {
         throw guideError('No hay opciones vigentes para esa reposición. Pide de nuevo los lotes disponibles; no cambié el borrador.');
       }
@@ -2222,7 +2255,7 @@ async function structuredCloseMaterialIntent(input) {
       draft.materialsAnswered = true;
       draft.materialIssue = null;
     } else if (searchesRegisteredLots) {
-      await searchRegisteredReplacementLots(db, draft, order, rawText, advance, evidence);
+      await searchRegisteredReplacementLots(db, draft, prior, order, rawText, advance, evidence);
     } else if (searchesLots) {
       const item = draft.materialPending;
       if (!item?.sku || item.cantidad == null || item.lote || (item.damageReport && !item.replacementDecision)) {

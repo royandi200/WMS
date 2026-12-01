@@ -354,6 +354,53 @@ test('la elección ordinal de BBC usa las opciones vigentes y completa solo la r
   assert.equal(db.writes.length, 1);
 });
 
+test('buscar lotes por partida numerada conserva el lote y la ubicación hasta una elección explícita', async () => {
+  const liner = { sku: '00035-LNTP60', producto: 'Liners', cantidad: 2, unidad: 'und', lote: 'LINER-QA', ubicacion: 'A14', motivo: 'ruptura' };
+  const tarros = { sku: '00006-TRP', producto: 'Tarros', cantidad: 2, unidad: 'und', lote: 'TARRO-ACTUAL', ubicacion: 'B18', motivo: 'mal manejo' };
+  const initialDraft = { orderId: 113, conforming: 19, waste: 1, reason: 'daño de empaque',
+    wasteClassified: true, location: 'D3', materials: [liner, tarros], materialsAnswered: true, reviewShown: true };
+  const replacementOptions = [{ lote: 'TARRO-ACTUAL', ubicacion: 'B18', disponible: 220 },
+    { lote: 'TARRO-NUEVO', ubicacion: 'A13', disponible: 120 }, { lote: 'SIN-SALDO', ubicacion: 'B18', disponible: 1 }];
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft, withTarros: true,
+    replacementOptions, stockLocations: { 'TARRO-NUEVO': 'A13' }, ...extra });
+  const db = makeDb();
+  const phrase = 'cambia lote partida 2';
+  const instruct = (connection, rawText, advance) => advanceCloseGuide({ db: connection, userId: 7, implicitContext: true, rawText,
+    params: { avance_materiales: { ...advance, evidencia: rawText } } });
+  const ask = (connection = db, rawText = phrase, fields = {}) => instruct(connection, rawText, { intencion: 'BUSCAR_LOTES', partida: 2, ...fields });
+  const choose = (connection = db) => instruct(connection, 'Verifiqué la etiqueta y coincide con la primera opción.',
+    { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 1 });
+  await assert.rejects(ask(db, phrase, { partida: 1 }), /Para qué partida/u);
+  await assert.rejects(ask(db, '¿Hay otros lotes para la primera o segunda partida?'), /Para qué partida/u);
+  await assert.rejects(ask(db, phrase, { ubicacion: 'A13' }), /en qué ubicación/u);
+  await assert.rejects(ask(db, phrase, { cantidad: 3 }), /datos de la reposición/u);
+  await assert.rejects(choose(), /No hay opciones vigentes/u);
+  assert.equal(db.writes.length, 0);
+
+  const menu = await ask();
+  assert.deepEqual(menu.draft.materials, [liner, tarros]);
+  assert.equal(menu.draft.materialChoice.index, 1);
+  assert.deepEqual(menu.draft.materialChoice.options.map(option => option.lote), ['TARRO-NUEVO']);
+  assert.match(menu.message, /Lote actual: \*TARRO-ACTUAL\* \| ubicación: \*B18\*[\s\S]+TARRO-NUEVO[\s\S]+A13/u);
+  assert.doesNotMatch(menu.message, /SIN-SALDO|confirmo cierre/u);
+  const filtered = await ask(makeDb(), '¿Hay otros lotes para la segunda partida en B18?', { ubicacion: 'B18' });
+  assert.deepEqual(filtered.draft.materialChoice.options, []);
+  assert.deepEqual(filtered.draft.materials, [liner, tarros]);
+  const stale = makeDb({ ...menu.draft, materials: [liner, { ...tarros, ubicacion: 'A13' }] });
+  await assert.rejects(choose(stale), /partida o sus opciones cambiaron/u);
+  assert.equal(stale.writes.length, 0);
+
+  const selected = await choose();
+  assert.deepEqual(selected.draft.materials, [liner, { ...tarros, lote: 'TARRO-NUEVO', ubicacion: 'A13',
+    validatedLotKey: '00006-TRP|2|TARRO-NUEVO|A13' }]);
+  assert.equal(selected.draft.materialChoice, null);
+  assert.equal(selected.draft.conforming, 19);
+  assert.equal(selected.draft.waste, 1);
+  assert.equal(selected.draft.location, 'D3');
+  assert.equal(selected.params, undefined);
+  assert.ok(db.writes.every(sql => /INSERT INTO produccion_cierre_borradores/u.test(sql)));
+});
+
 test('consultar otros lotes de la partida registrada conserva B11 y solo cambia el lote al elegir', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'TPGG-2610-A',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|TPGG-2610-A|B11' };

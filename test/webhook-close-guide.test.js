@@ -435,6 +435,38 @@ test('la elección por audio que llega desde BBC se aplica solo a la lista vigen
   }
 });
 
+test('el webhook abre alternativas para «cambia lote partida 2» sin editar la partida', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'cambia lote partida 2';
+  const liner = { sku: '00035-LNTP60', producto: 'Liners', cantidad: 2, lote: 'LINER-QA', ubicacion: 'A14', motivo: 'ruptura' };
+  const tarros = { sku: '00001-TPBI', producto: 'Tarros QA', cantidad: 2, lote: 'TARRO-ACTUAL', ubicacion: 'B18', motivo: 'mal manejo' };
+  const before = { orderId: 103, conforming: 9, waste: 1, reason: 'daño de empaque', wasteClassified: true,
+    location: 'D3', materials: [liner, tarros], materialsAnswered: true, reviewShown: true };
+  closeDraft = JSON.stringify(before);
+  closeLotOptions = [{ lote: 'TARRO-ACTUAL', ubicacion: 'B18', disponible: 220 },
+    { lote: 'TARRO-NUEVO', ubicacion: 'A13', disponible: 120 }];
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const params = { avance_materiales: { intencion: 'BUSCAR_LOTES', partida: 2, evidencia: phrase } };
+    const res = await invoke(action, phrase, params, phrase, true);
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, 'BUSCAR_LOTES');
+    assert.equal(res.body.context.inventory_changed, false);
+    const draft = JSON.parse(closeDraft);
+    assert.deepEqual(draft.materials, before.materials);
+    assert.equal(draft.materialChoice.index, 1);
+    assert.deepEqual(draft.materialChoice.options.map(option => option.lote), ['TARRO-NUEVO']);
+    assert.match(res.body.mensaje, /B18[\s\S]+TARRO-NUEVO[\s\S]+A13/u);
+    assert.doesNotMatch(res.body.mensaje, /confirmo cierre/u);
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    closeLotOptions = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('BBC puede mostrar y elegir otros lotes de una partida sin cambiar la ubicación ni el inventario', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const phrase = 'El lote de las tapas no coincide con la etiqueta. ¿Qué otros lotes de las tapas hay en la A ocho?';
