@@ -68,7 +68,8 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: quitar una partida[^\n]+"partida":1,"producto":"tapas","eliminar":true[^\n]+No uses `SIN_REPOSICION`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: responder la causa del insumo en curso[^\n]+"intencion":"INFORMAR_MOTIVO_REPOSICION_PENDIENTE","motivo":"mal manejo"[^\n]+no envíes `producto`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: corregir el motivo por número de partida[^\n]+"editar_borrador":true,"evidencia":[^\n]+"material":\{"partida":1,"motivo":"falta de personal capacitado"\}[^\n]+nunca pongas `evidencia` dentro de `material`/u);
-  assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: buscar otros lotes por número de partida[^\n]+"intencion":"BUSCAR_LOTES","partida":2[^\n]+No uses `editar_borrador` ni `avance_cierre.material` para abrir la lista/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: buscar otros lotes por número de partida[^\n]+"intencion":"BUSCAR_LOTES","partida":2,"evidencia":"Cambia lote partida dos"[^\n]+No uses `aclarar: "partida"`[^\n]+No uses `editar_borrador` ni `avance_cierre.material` para abrir la lista/u);
+  assert.match(contract, /«Partida dos» identifica `partida: 2`; no uses `aclarar: "partida"`/u);
   const combinedRule = prompt.split('\n').find(line => line.startsWith('**Prioridad: corregir juntos los conformes'));
   const sample = JSON.parse(combinedRule.match(/`(\{"reporte_cierre":.*?\})`/u)[1]).reporte_cierre;
   assert.equal(sample.terminado.conformes, 17);
