@@ -4,7 +4,10 @@ Registro corto del avance trabajado con Claude. Se lee al empezar cada sesión y
 actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado vive en
 `docs/PROJECT_CHANGELOG.md` y `docs/bitacora-pruebas-manuales-2026-09.md`.
 
-## Estado actual (2026-11-25)
+## Estado actual (2026-12-01)
+
+- Despachos por WhatsApp: el embalaje usa los tipos existentes de Kardex y una referencia
+  propia por despacho o remisión, sin migración. Pendiente la validación operativa de ambos casos QA.
 
 - 2026-11-23, continuidad de borradores de OP: una corrección posterior a la
   ventana de 45 minutos perdía cantidad, producto y destino aunque el JSON
@@ -50,6 +53,9 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 
 ## Pendientes (en orden)
 
+- Validar por WhatsApp los despachos sintéticos `DSP ID 71` (con embalaje) y `DSP ID 72`
+  (sin embalaje). El WMS compartido se usa para las pruebas previas a la salida en vivo.
+
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
 base (falta definir acceso a MySQL; por el dashboard solo hay listados) → c) limpiar datos QA, con lista
 aprobada por el usuario → d) cargar saldos y lotes de Sofi → e) programar equivalencias y encender ventas.
@@ -81,6 +87,15 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
     GELATINA - CREATINA, FOS Y PROBIOTICOS» (¿00052-MPCG Creagums o 00050-MPRO Probióticos?).
 
 ## Registro (más reciente primero)
+
+### 2026-12-01
+- WhatsApp pide las cajas y tapas realmente usadas, incluido cero, antes de la confirmación final.
+- El consumo confirmado registra SKU, lote, ubicación, cantidad y referencia de embalaje en la
+  misma transacción; usa `DESPACHO` o `ENVIO_MAQUILA_3Q` en Kardex, sin ampliar su `ENUM`.
+- El dashboard conserva su flujo previo. No se ejecutó DDL ni se modificó BuilderBot.
+- Datos QA: 3 tapas `00283-TPDCJM` en el lote `QA-EMBAL-20261201-TPDCJM`, D11, con ajuste
+  en Kardex. Despachos sintéticos `71` (CreaGums) y `72` (Zenova In & Out) preparados con
+  reservas de lotes demo, sin descontar existencias ni operar en Siigo.
 
 ### 2026-11-25
 - Pruebas WhatsApp (agente +57 317 3292904, tras reiniciar el bot en BBC: no respondía): selección natural

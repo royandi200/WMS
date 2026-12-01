@@ -4,6 +4,11 @@ function packagingError(message, status = 409) {
   return Object.assign(new Error(message), { status });
 }
 
+const PACKAGING_MOVEMENT = {
+  SIIGO: { action: 'DESPACHO', referenceType: 'despacho_embalaje' },
+  MAQUILA_3Q: { action: 'ENVIO_MAQUILA_3Q', referenceType: 'maquila_embalaje_3q' },
+};
+
 function checkedPackaging(packaging) {
   if (!packaging || packaging.boxesDeclared !== true || packaging.lidsDeclared !== true
     || !Array.isArray(packaging.lines)) {
@@ -69,11 +74,13 @@ async function allocatePackaging(db, declarations) {
 
 async function consumeDispatchPackaging(conn, { type, referenceId, userId, packaging }) {
   const lines = checkedPackaging(packaging);
+  if (!Object.hasOwn(PACKAGING_MOVEMENT, type)) throw packagingError('Tipo de despacho inválido para el embalaje.');
+  const { action, referenceType } = PACKAGING_MOVEMENT[type];
   const consumed = [];
   for (const line of lines) {
     const [rows] = await conn.execute(
       `SELECT s.id, s.producto_id, s.bodega_id, s.ubicacion_id, s.lote,
-              p.siigo_code, p.nombre, c.clase
+              p.siigo_code, p.nombre, c.clase, l.id AS lot_id, u.codigo AS ubicacion
          FROM stock s
          JOIN productos p ON p.id = s.producto_id AND p.activo = 1 AND p.control_stock = 1
          JOIN despacho_embalaje_catalogo c ON c.producto_id = p.id AND c.activo = 1
@@ -95,14 +102,14 @@ async function consumeDispatchPackaging(conn, { type, referenceId, userId, packa
     if (stockUpdate.affectedRows !== 1) throw packagingError(`Stock insuficiente de ${item.nombre}; no se confirmó el despacho.`);
     const [lotUpdate] = await conn.execute(
       `UPDATE lots SET qty_current = qty_current - ?, updated_at = NOW()
-        WHERE lpn = ? AND product_id = ? AND status = 'DISPONIBLE' AND qty_current >= ?`,
-      [line.quantity, item.lote, item.producto_id, line.quantity]
+        WHERE id = ? AND status = 'DISPONIBLE' AND qty_current >= ?`,
+      [line.quantity, item.lot_id, line.quantity]
     );
     if (lotUpdate.affectedRows !== 1) throw packagingError(`Saldo insuficiente en lote ${item.lote}; no se confirmó el despacho.`);
     await conn.execute(
       `UPDATE lots SET status = IF(qty_current <= 0, 'AGOTADO', 'DISPONIBLE')
-        WHERE lpn = ? AND product_id = ?`,
-      [item.lote, item.producto_id]
+        WHERE id = ?`,
+      [item.lot_id]
     );
     await conn.execute(
       `INSERT INTO despacho_embalaje_consumos
@@ -117,24 +124,24 @@ async function consumeDispatchPackaging(conn, { type, referenceId, userId, packa
           referencia_id, referencia_tipo, usuario_id, siigo_sync)
        VALUES ('salida', ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       [item.producto_id, item.bodega_id, item.ubicacion_id, item.lote,
-        line.quantity, referenceId, type === 'SIIGO' ? 'despacho_embalaje' : 'maquila_embalaje_3q', userId]
+        line.quantity, referenceId, referenceType, userId]
     );
     const [lotRows] = await conn.execute(
-      'SELECT id, qty_current FROM lots WHERE lpn = ? AND product_id = ? LIMIT 1',
-      [item.lote, item.producto_id]
+      'SELECT qty_current FROM lots WHERE id = ?',
+      [item.lot_id]
     );
     await conn.execute(
       `INSERT INTO kardex
          (id, tx_id, lot_id, product_id, user_id, action, qty, balance_after,
           reference, notes, approved_by, created_at)
-       VALUES (?, ?, ?, ?, ?, 'EMBALAJE_DESPACHO', ?, ?, ?, ?, ?, NOW())`,
-      [crypto.randomUUID(), crypto.randomUUID(), lotRows[0]?.id || null,
-        item.producto_id, userId, -line.quantity, Number(lotRows[0]?.qty_current || 0),
-        `${type === 'SIIGO' ? 'despacho' : 'maquila-envio'}:${referenceId}`,
-        `${item.clase}; ${item.nombre}; lote ${item.lote}`, userId]
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [crypto.randomUUID(), crypto.randomUUID(), item.lot_id,
+        item.producto_id, userId, action, -line.quantity, Number(lotRows[0].qty_current),
+        `${referenceType}:${referenceId}`,
+        `Embalaje de despacho: ${item.clase}; lote ${item.lote}; ubicación ${item.ubicacion}`, userId]
     );
     consumed.push({ sku: item.siigo_code, nombre: item.nombre, cantidad: line.quantity,
-      lote: item.lote, clase: item.clase });
+      lote: item.lote, ubicacion: item.ubicacion, clase: item.clase });
   }
   return consumed;
 }

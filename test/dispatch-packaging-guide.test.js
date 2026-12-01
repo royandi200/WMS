@@ -58,7 +58,8 @@ test('un despacho Siigo exige resumen y segunda confirmación sin inferir capaci
   const db = fixture();
   const base = { db, userId: 4, params: {} };
   const first = await advanceDispatchPackaging({ ...base, rawText: 'Confirma el despacho ID 60' });
-  assert.match(first.message, /cuántas cajas/u);
+  assert.match(first.message, /cuántas cajas/iu);
+  assert.match(first.message, /0 cajas y 0 tapas/u);
   const choices = await advanceDispatchPackaging({ ...base, rawText: '2 cajas y 1 tapa' });
   assert.match(choices.message, /00040-CMV/u);
   const review = await advanceDispatchPackaging({ ...base, rawText: 'opción 1' });

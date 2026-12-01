@@ -245,7 +245,7 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   }
   if (!draft.boxesDeclared) {
     await saveDraft(db, userId, draft);
-    return { message: `📦 Para el despacho ID ${ref}, indica cuántas cajas usaste y de qué SKU o tipo. Si no usaste ninguna, di «0 cajas». La capacidad nominal de la caja no determina la cantidad consumida.\n${boxOptions(boxes)}\nNo se modificó inventario.`, draft };
+    return { message: `📦 ¿Cuántas cajas usaste para el despacho ID ${ref} y de qué tipo? Puedes indicar el nombre o SKU de cada caja y cuántas tapas de caja máster usaste. Si no usaste embalaje propio, di «0 cajas y 0 tapas».\nNo se modificó inventario.`, draft };
   }
   if (!draft.lidsDeclared) {
     await saveDraft(db, userId, draft);

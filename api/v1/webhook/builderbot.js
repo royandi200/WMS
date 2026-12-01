@@ -3961,7 +3961,7 @@ module.exports = async (req, res) => {
                 ]),
                 '', '*Embalaje consumido*',
                 ...(shipment.embalaje?.length
-                  ? shipment.embalaje.map(item => `• ${item.nombre} (${item.sku}): ${item.cantidad} und | lote ${item.lote}`)
+                  ? shipment.embalaje.map(item => `• ${item.nombre} (${item.sku}): ${item.cantidad} und | lote ${item.lote} | ubicación ${item.ubicacion}`)
                   : ['• Sin cajas ni tapas']),
               ].join('\n');
           responseContext.dispatch = { ...shipment, dispatch_id: `3Q-${outsourcingShipmentId}` };
@@ -3999,7 +3999,7 @@ module.exports = async (req, res) => {
               ...lots,
               '', '*Embalaje consumido*',
               ...(dispatchResult.embalaje?.length
-                ? dispatchResult.embalaje.map(item => `• ${item.nombre} (${item.sku}): ${item.cantidad} und | lote ${item.lote}`)
+                ? dispatchResult.embalaje.map(item => `• ${item.nombre} (${item.sku}): ${item.cantidad} und | lote ${item.lote} | ubicación ${item.ubicacion}`)
                 : ['• Sin cajas ni tapas']),
             ].join('\n');
         responseContext.dispatch = dispatchResult;
