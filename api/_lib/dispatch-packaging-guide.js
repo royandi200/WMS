@@ -155,12 +155,12 @@ async function preview(db, draft) {
     '', '*Cajas declaradas*',
     ...(draft.boxes.length ? draft.boxes.map(box => `• ${box.name} (${box.sku}): ${box.quantity} und`) : ['• 0 cajas']),
     `*Tapas de caja máster*: ${draft.lidsQuantity} und`,
-    '', '*Lotes y ubicaciones previstos para consumo*',
+    '', '*Embalaje que se descontará al confirmar*',
     ...(draft.lines.length ? draft.lines.map(line => `• ${line.sku}: ${line.quantity} und | lote ${line.lot} | ${line.location}`) : ['• Ninguno']),
     ...(masterBoxes !== draft.lidsQuantity
       ? ['', `⚠️ Declaraste ${masterBoxes} caja(s) máster y ${draft.lidsQuantity} tapa(s) de caja máster. Verifica si es correcto; no ajusté ninguna cantidad automáticamente.`]
       : []),
-    '', 'Verifica físicamente las partidas. Puedes corregir las cantidades o el tipo de caja antes de confirmar.',
+    '', 'Si el lote o la ubicación de alguna caja o tapa no coincide con lo que tomaste físicamente, no confirmes. Puedes corregir las cantidades o el tipo de caja antes de confirmar.',
     'No calculé cajas ni tapas a partir de las unidades despachadas.',
     `Si todo coincide, responde *confirmo despacho ID ${ref}*. Hasta entonces no se modifica inventario.`,
   ].join('\n');
