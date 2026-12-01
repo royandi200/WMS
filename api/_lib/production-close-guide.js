@@ -1650,12 +1650,17 @@ function assertCloseMaterialRemoval(rawText, evidence, material) {
   for (const value of [rawText, evidence]) {
     const text = normalize(value);
     const match = removal.exec(text);
-    const references = [...text.matchAll(new RegExp(`\\b(?:partida|fila|renglon)\\s*(?:numero\\s+)?#?\\s*${NUMBER}\\b`, 'gu'))];
     if (!match || /[?¿]/u.test(text) || /\b(?:no|ni|nunca|quiza|quizas|tal vez|puede que)\b/u.test(text.slice(0, match.index))
-      || references.length !== 1 || quantity(references[0][1]) !== material.partida
-      || new RegExp(`^\\s*[,;]?\\s*(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?${NUMBER}\\b`, 'u')
-        .test(text.slice(references[0].index + references[0][0].length))) throw guideError(error);
+      || !mentionsOnlyClosePart(text, material.partida)) throw guideError(error);
   }
+}
+
+function mentionsOnlyClosePart(text, part) {
+  if (!Number.isSafeInteger(part) || part < 1) return false;
+  const references = [...text.matchAll(new RegExp(`\\b(?:partida|fila|renglon)\\s*(?:numero\\s+)?#?\\s*${NUMBER}\\b`, 'gu'))];
+  return references.length === 1 && quantity(references[0][1]) === part
+    && !new RegExp(`^\\s*[,;]?\\s*(?:y|o|u|ni)\\s+(?:(?:la|el)\\s+)?${NUMBER}\\b`, 'u')
+      .test(text.slice(references[0].index + references[0][0].length));
 }
 
 async function removeRegisteredCloseMaterial(db, draft, prior, order, edit, rawText) {
@@ -2295,6 +2300,37 @@ function applyFinishedCloseEdit(draft, edit) {
   if (draft.conforming === 0) draft.location = null;
 }
 
+function isNumberedCloseReasonEdit(edit) {
+  const material = edit?.material;
+  return edit && Object.keys(edit).length === 1 && material && Object.keys(material).length === 2
+    && Object.hasOwn(material, 'partida') && Object.hasOwn(material, 'motivo');
+}
+
+function recoverNumberedReasonDraftEdit(params) {
+  const material = params.avance_cierre?.material;
+  if (!material || !Object.hasOwn(material, 'partida') || !Object.hasOwn(material, 'motivo')
+    || !Object.hasOwn(material, 'evidencia') || Object.hasOwn(params, 'editar_borrador')) return null;
+  const error = 'Indica solo el motivo y la partida del borrador que quieres corregir. No cambié nada.';
+  checkDraftFields(params, ['avance_cierre', 'id_orden'], error);
+  checkDraftFields(params.avance_cierre, ['material'], error);
+  checkDraftFields(material, ['partida', 'motivo', 'evidencia'], error);
+  const { evidencia, ...edit } = material;
+  return { ...(Object.hasOwn(params, 'id_orden') ? { id_orden: params.id_orden } : {}),
+    editar_borrador: true, evidencia, avance_cierre: { material: edit } };
+}
+
+function editNumberedCloseReason(draft, prior, material, rawText, evidence) {
+  const { partida, motivo } = material;
+  if (!mentionsOnlyClosePart(normalize(rawText), partida) || !mentionsOnlyClosePart(normalize(evidence), partida)) {
+    throw guideError('¿De qué partida del resumen quieres corregir el motivo? No cambié el borrador.');
+  }
+  const line = draft.materials?.[partida - 1];
+  if (!line?.lote || JSON.stringify(line) !== JSON.stringify(prior.materials?.[partida - 1])) {
+    throw guideError('Esa partida no figura igual o no tiene lote en el borrador. Revisa el resumen; no cambié nada.');
+  }
+  line.motivo = verifiedReplacementReason(rawText, evidence, motivo);
+}
+
 async function editCloseDraft(input) {
   const { db, userId, rawText, params } = input;
   if (Object.hasOwn(params, 'avance_materiales') && !Object.hasOwn(params, 'avance_cierre')) {
@@ -2323,6 +2359,7 @@ async function editCloseDraft(input) {
   checkDraftFields(edit, ['conformes', 'merma_pt', 'motivo_merma_pt', 'ubicacion_pt', 'material'],
     'Indica la cantidad, merma, ubicación o partida de insumo que quieres corregir.');
   const removesMaterial = edit.material && Object.hasOwn(edit.material, 'eliminar');
+  const numberedReason = isNumberedCloseReasonEdit(edit);
   if (removesMaterial) {
     checkDraftFields(edit, ['material'], 'Quita la partida en un mensaje separado para no mezclarla con otros cambios.');
     assertCloseMaterialRemoval(rawText, params.evidencia, edit.material);
@@ -2358,6 +2395,8 @@ async function editCloseDraft(input) {
     let prefix;
     if (removesMaterial) {
       prefix = await removeRegisteredCloseMaterial(db, draft, prior, order, edit.material, rawText);
+    } else if (numberedReason) {
+      editNumberedCloseReason(draft, prior, edit.material, rawText, params.evidencia);
     } else {
       applyFinishedCloseEdit(draft, edit);
       await validateCloseFields(db, order, draft);
@@ -2372,7 +2411,8 @@ async function editCloseDraft(input) {
     await db.commit();
     const summary = guideSummary(order, draft, draft.suggestedLocation);
     return { message: prefix ? `${prefix}\n\n${summary}` : summary, draft,
-      ...(removesMaterial ? { materialIntent: 'QUITAR_REPOSICION_REGISTRADA' } : {}) };
+      ...(removesMaterial ? { materialIntent: 'QUITAR_REPOSICION_REGISTRADA' }
+        : numberedReason ? { materialIntent: 'CORREGIR_MOTIVO_PARTIDA_REGISTRADA' } : {}) };
   } catch (error) {
     await db.rollback().catch(() => {});
     throw error;
@@ -2603,6 +2643,6 @@ async function advanceCloseGuide({ db, userId, from, rawText, params = {}, impli
     : summary, draft };
 }
 
-module.exports = { advanceCloseGuide, closeFields, closeOrderReference, confirmed,
+module.exports = { advanceCloseGuide, closeFields, closeOrderReference, confirmed, recoverNumberedReasonDraftEdit, isNumberedCloseReasonEdit,
   finishDraft, guideSummary, hasUncertainReplacementQuantity, isCloseFollowup, isUncertainConformingCount,
   parseMaterialSegments, pendingCloseDraft, unresolvedReplacementCountSubject };

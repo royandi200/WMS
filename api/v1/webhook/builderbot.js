@@ -126,7 +126,8 @@ const { closeProductionOrder } = require('../../_lib/production-close');
 const { closedProductionMessage } = require('../../_lib/production-close-message');
 const { advanceCloseGuide,
   closeOrderReference, finishDraft: finishCloseDraft, hasUncertainReplacementQuantity, isCloseFollowup,
-  isUncertainConformingCount, pendingCloseDraft, unresolvedReplacementCountSubject } = require('../../_lib/production-close-guide');
+  isNumberedCloseReasonEdit, isUncertainConformingCount, pendingCloseDraft, recoverNumberedReasonDraftEdit,
+  unresolvedReplacementCountSubject } = require('../../_lib/production-close-guide');
 const { groundedCloseCorrection } = require('../../_lib/production-close-correction');
 const {
   hasProductionCloseIntent,
@@ -1926,6 +1927,8 @@ module.exports = async (req, res) => {
       }
     }
 
+    const recoveredNumberedReason = action === 'CERRAR_ORDEN_PRODUCCION' ? recoverNumberedReasonDraftEdit(params) : null;
+    if (recoveredNumberedReason) params = recoveredNumberedReason;
     const editingDraft = Object.hasOwn(params, 'editar_borrador');
     const materialCloseIntent = action === 'CERRAR_ORDEN_PRODUCCION'
       && (Object.hasOwn(params, 'reporte_cierre')
@@ -1940,7 +1943,8 @@ module.exports = async (req, res) => {
         await saveLog(db, { from, action, priority, payload: rawBody, response: { error: 'RBAC_DENIED' }, status: 'REJECTED' });
         return await finalizeHandledResponse({ ok: false, message: msg, mensaje: msg, error: 'RBAC_DENIED' });
       }
-      const userText = materialCloseIntent
+      const numberedReason = action === 'CERRAR_ORDEN_PRODUCCION' && isNumberedCloseReasonEdit(params.avance_cierre);
+      const userText = numberedReason ? currentUserText(rawBody, {}, { allowParams: false }) : materialCloseIntent
         ? (currentUserText(rawBody, {}, { allowParams: false }) || contractUserText)
         : currentText(rawBody, info);
       if (Object.hasOwn(params, 'aclarar')) {
@@ -1953,7 +1957,7 @@ module.exports = async (req, res) => {
         await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
         return await finalizeHandledResponse(body);
       }
-      if (!receptionEdit) return await handleCloseDraft(userText);
+      if (!receptionEdit) return await handleCloseDraft(userText, recoveredNumberedReason ? 'numbered-reason-envelope' : null);
       const result = await advanceGuidedReception({ db, params, rawText: userText, user, from });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const body = { ok: true, message: result.message, mensaje: result.message,

@@ -462,6 +462,33 @@ test('una respuesta de causa completa el insumo en curso y muestra los lotes del
   assert.equal(db.writes.length, 1);
 });
 
+test('una corrección aislada por partida reconoce el número hablado y guarda solo el motivo afirmado', async () => {
+  const liner = { sku: '00035-LNTP60', producto: 'Liner', cantidad: 2, lote: 'LINER-QA', ubicacion: 'A14', motivo: 'mal manejo' };
+  const tarro = { sku: '00006-TRP', producto: 'Tarro', cantidad: 2, lote: 'TARRO-QA', ubicacion: 'B18', motivo: 'mal manejo' };
+  const draft = { orderId: 113, conforming: 19, waste: 1, reason: 'mala suerte', location: 'D3',
+    materials: [liner, tarro], materialsAnswered: true, reviewShown: true };
+  const db = fakeDb({ orderId: 113, planned: 20, initialDraft: draft });
+  const phrase = 'la causa de la partida uno es falta de personal capacitado';
+  const motivo = 'falta de personal capacitado';
+  const send = (rawText = phrase, partida = 1, value = motivo, evidencia = rawText) => advanceCloseGuide({
+    db, userId: 7, rawText, implicitContext: true, params: { editar_borrador: true, evidencia,
+      avance_cierre: { material: { partida, motivo: value } } },
+  });
+  await assert.rejects(send(phrase, 2), /De qué partida/u);
+  await assert.rejects(send('La causa de la partida uno o dos es falta de personal capacitado'), /De qué partida/u);
+  await assert.rejects(send(phrase, 1, 'empaque dañado'), /motivo correcto/u);
+  await assert.rejects(send('La causa de la partida uno no fue falta de personal capacitado'), /motivo correcto/u);
+  await assert.rejects(send(phrase, 1, motivo, 'falta de personal capacitado'), /De qué partida/u);
+  assert.equal(db.writes.length, 0);
+
+  const accepted = await send();
+  assert.equal(accepted.materialIntent, 'CORREGIR_MOTIVO_PARTIDA_REGISTRADA');
+  assert.deepEqual(accepted.draft, { ...draft, materials: [{ ...liner, motivo }, tarro] });
+  assert.equal(accepted.params, undefined);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+});
+
 test('la corrección de motivo aplica solo la causa afirmada que envía BBC', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'tapas-l-l-23',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|tapas-l-l-23|B11' };

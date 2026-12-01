@@ -508,6 +508,45 @@ test('BBC envía solo la causa del insumo pendiente y el webhook no exige nombra
   }
 });
 
+test('el webhook corrige el motivo de partida uno incluso con la evidencia anidada del log 23710', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'la causa de la partida uno es falta de personal capacitado';
+  const motivo = 'falta de personal capacitado';
+  const line = { sku: '00035-LNTP60', producto: 'Liner', cantidad: 2, lote: 'LOTE-LINER', ubicacion: 'A14', motivo: 'mal manejo' };
+  const other = { sku: '00006-TRP', producto: 'Tarro', cantidad: 2, lote: 'LOTE-TARRO', ubicacion: 'B18', motivo: 'mal manejo' };
+  const before = { orderId: 103, conforming: 9, waste: 1, wasteClassified: true,
+    reason: 'sello incompleto', location: 'D3', materials: [line, other], materialsAnswered: true, reviewShown: true };
+  const canonical = { editar_borrador: true, evidencia: phrase, avance_cierre: { material: { partida: 1, motivo } } };
+  const incoming = { avance_cierre: { material: { partida: 1, motivo, evidencia: phrase } } };
+  const send = (params, transportText = phrase) => invoke(action, phrase, params, transportText, true);
+  lastWorkflowAction = action;
+  closeDraft = JSON.stringify(before);
+  try {
+    writes.length = 0;
+    const omitConfirmation = await send({ ...incoming, confirmar_cierre: true });
+    assert.equal(omitConfirmation.body.ok, false);
+    const wrongTransport = await send(incoming, 'la causa de la partida dos es falta de personal capacitado');
+    assert.equal(wrongTransport.body.ok, false);
+    assert.deepEqual(JSON.parse(closeDraft), before);
+    assert.equal(writes.some(entry => /INSERT INTO produccion_cierre_borradores/u.test(entry.sql)), false);
+
+    for (const params of [canonical, incoming]) {
+      writes.length = 0;
+      closeDraft = JSON.stringify(before);
+      const res = await send(params);
+      assert.equal(res.body.ok, true, res.body.message);
+      assert.equal(res.body.context.close_material_intent, 'CORREGIR_MOTIVO_PARTIDA_REGISTRADA');
+      assert.equal(res.body.context.close_action_recovery, params === incoming ? 'numbered-reason-envelope' : undefined);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.deepEqual(JSON.parse(closeDraft), { ...before, materials: [{ ...line, motivo }, other] });
+      assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+    }
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('BBC corrige el motivo afirmado por audio sin pedir cantidad ni tocar otros campos', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'Fue porque la rosca venía deformada';
