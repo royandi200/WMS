@@ -478,6 +478,36 @@ test('BBC puede mostrar y elegir otros lotes de una partida sin cambiar la ubica
   }
 });
 
+test('BBC envía solo la causa del insumo pendiente y el webhook no exige nombrarlo de nuevo', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'la causa fue por mal manejo';
+  const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2,
+    lote: 'LOTE-QA', ubicacion: 'A8', motivo: null, validatedLotKey: '00001-TPBI|2|LOTE-QA|A8' };
+  const before = { orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [], materialPending: line,
+    materialQueue: [], materialsAnswered: false, reviewShown: false };
+  closeDraft = JSON.stringify(before);
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const intencion = 'INFORMAR_MOTIVO_REPOSICION_PENDIENTE';
+    const params = { avance_materiales: { intencion, motivo: 'mal manejo', evidencia: phrase } };
+    const info = JSON.stringify({ kw: 'g0m@s', '@ction': action, body: phrase, text: phrase, query: phrase, params });
+    const res = await invoke(action, phrase, params, phrase, false, phrase, { body: { info, kw: 'g0m@s' } });
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.equal(res.body.context.close_material_intent, intencion);
+    assert.equal(res.body.context.close_material_recovery, undefined);
+    assert.equal(res.body.context.inventory_changed, false);
+    assert.match(res.body.mensaje, /^🏭 Registré la causa de Tapas: mal manejo/u);
+    assert.deepEqual(JSON.parse(closeDraft), { ...before, materials: [{ ...line, motivo: 'mal manejo' }],
+      materialPending: null, materialsAnswered: true, reviewShown: true });
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('BBC corrige el motivo afirmado por audio sin pedir cantidad ni tocar otros campos', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const evidence = 'Fue porque la rosca venía deformada';

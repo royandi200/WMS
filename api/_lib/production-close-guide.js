@@ -1908,15 +1908,49 @@ function groundedReplacementReason(rawText, evidence, motive) {
   });
 }
 
-async function correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence) {
-  const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
-  const motivo = draftFieldText(advance.motivo, 255, 'el motivo nuevo de la reposición');
+function verifiedReplacementReason(rawText, evidence, value) {
+  const motivo = draftFieldText(value, 255, 'el motivo de la reposición');
   const clean = cleanMaterialCause(motivo);
-  if (!clean || !groundedReplacementReason(rawText, evidence, clean)) {
+  if (!clean || quantity(clean) != null || /^(?:si|no|ok|listo|correcto)$/u.test(normalize(clean))
+    || !groundedReplacementReason(rawText, evidence, clean)) {
     throw guideError('¿Cuál es el motivo correcto de esa reposición? No cambié el borrador.');
   }
+  return clean;
+}
+
+async function correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence) {
+  const { producto } = structuredMaterialData(rawText, { producto: advance.producto }, rawText);
+  const motivo = verifiedReplacementReason(rawText, evidence, advance.motivo);
   const { line } = await registeredReplacementByAlias(db, draft, order, producto);
-  line.motivo = clean;
+  line.motivo = motivo;
+}
+
+async function completePendingReplacementReason(db, draft, prior, order, rawText, advance, evidence) {
+  const line = draft.materialPending;
+  if (!line?.sku || !line.lote || !line.ubicacion || !(Number(line.cantidad) > 0) || line.motivo
+    || line.discardedOrigin || line.quantityNeedsVerification || (line.damageReport && !line.replacementDecision)
+    || draft.materialChoice || JSON.stringify(line) !== JSON.stringify(prior.materialPending)) {
+    throw guideError('No hay un insumo esperando solo su causa. Revisa el borrador; no cambié nada.');
+  }
+  const motivo = verifiedReplacementReason(rawText, evidence, advance.motivo);
+  const material = (await orderMaterials(db, order.id)).find(item => item.sku === line.sku);
+  if (!material) throw guideError('Ese insumo ya no pertenece a la OP. No cambié el borrador.');
+  if (draft.materials.some(item => item.sku === line.sku && normalize(item.lote) === normalize(line.lote)
+    && normalize(item.ubicacion) === normalize(line.ubicacion))) {
+    throw guideError('Ya hay una partida para ese insumo, lote y ubicación. Revisa el total; no cambié el borrador.');
+  }
+  const candidate = { ...line };
+  const error = await validateReplacementLot(db, material, candidate);
+  if (error) throw guideError(`${error} No cambié el borrador.`);
+  const { damageReport, replacementDecision, ...saved } = line;
+  draft.materials.push({ ...saved, motivo, validatedLotKey: candidate.validatedLotKey });
+  draft.materialPending = null;
+  draft.materialsAnswered = true;
+  promoteQueuedMaterial(draft);
+  const next = draft.materialPending;
+  if (next?.sku && Number(next.cantidad) > 0 && !next.lote && !next.quantityNeedsVerification
+    && (!next.damageReport || next.replacementDecision)) await startLotChoice(db, draft, order, 'pending');
+  return `Registré la causa de ${line.producto || line.sku}: ${motivo}.`;
 }
 
 async function searchRegisteredReplacementLots(db, draft, order, rawText, advance, evidence) {
@@ -2028,6 +2062,7 @@ async function structuredCloseMaterialIntent(input) {
   const correctsRegistered = advance.intencion === 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA';
   const correctsBothQuantities = correctsRegistered && report && Object.hasOwn(report, 'terminado');
   const correctsReason = advance.intencion === 'CORREGIR_MOTIVO_REPOSICION_REGISTRADA';
+  const completesReason = advance.intencion === 'INFORMAR_MOTIVO_REPOSICION_PENDIENTE';
   const selectsLot = advance.intencion === 'ELEGIR_LOTE_REPOSICION';
   const holdsQuantity = advance.intencion === 'CANTIDAD_REPOSICION_POR_VERIFICAR';
   const discardsOrigin = advance.intencion === 'DESCARTAR_ORIGEN_REPOSICION';
@@ -2036,15 +2071,15 @@ async function structuredCloseMaterialIntent(input) {
   const searchesRegisteredLots = searchesLots && Object.hasOwn(advance, 'producto');
   const limitedRecoveredLookup = input.recoveredEnvelope && searchesLots && !finished;
   const hasMaterials = !report || Object.hasOwn(report, 'reposicion');
-  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !correctsReason && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
+  if (hasMaterials && !reportsDamage && !reportsReplacement && !decidesReplacement && !correctsPending && !correctsRegistered && !correctsReason && !completesReason && !selectsLot && !holdsQuantity && !discardsOrigin && !reportsNone && !searchesLots) {
     throw guideError('Indica qué quieres revisar de la reposición.');
   }
   const mixed = params.editar_borrador === true;
   if (correctsRegistered && (mixed || (input.recoveredEnvelope && !correctsBothQuantities))) {
     throw guideError('Indica las cantidades que quieres corregir en un solo reporte. No cambié el borrador.');
   }
-  if (correctsReason && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
-    throw guideError('Corrige solo el motivo de esa reposición. No cambié el borrador.');
+  if ((correctsReason || completesReason) && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
+    throw guideError('Indica el motivo de esa reposición en un mensaje separado. No cambié el borrador.');
   }
   if (selectsLot && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
@@ -2062,7 +2097,7 @@ async function structuredCloseMaterialIntent(input) {
   const fields = reportsDamage ? ['producto', 'cantidad', 'motivo'] : reportsReplacement ? ['items']
     : decidesReplacement ? ['confirmacion_reposicion', 'lote_reposicion', 'ubicacion']
       : correctsPending || correctsRegistered ? ['producto', 'cantidad'] : correctsReason ? ['producto', 'motivo']
-        : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
+        : completesReason ? ['motivo'] : selectsLot ? ['opcion'] : holdsQuantity ? ['producto']
         : discardsOrigin ? ['producto', 'ubicacion_descartada'] : searchesRegisteredLots ? ['ubicacion', 'producto']
           : searchesLots ? ['ubicacion'] : [];
   if (hasMaterials) checkDraftFields(advance, ['intencion', 'evidencia', ...fields],
@@ -2096,7 +2131,7 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (confirmed(rawText)) throw guideError('No puedo mezclar una reposición con la confirmación del cierre.');
   const existing = report && await pendingCloseDraft(db, userId);
-  const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !correctsReason && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
+  const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !correctsReason && !completesReason && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
@@ -2111,6 +2146,7 @@ async function structuredCloseMaterialIntent(input) {
       waste: null, reason: null, location: null, materials: [], materialsAnswered: false, reviewShown: false });
     let recoveredOriginDiscard = false;
     let recoveredOriginVerified = false;
+    let reasonAcknowledgement;
     const registeredQuantity = correctsRegistered || (correctsPending && !draft.materialPending
       && draft.materials?.length > 0 && !(report && Object.hasOwn(report, 'terminado')) && !mixed && !input.recoveredEnvelope);
     if (draft.materialPending?.quantityNeedsVerification
@@ -2153,6 +2189,8 @@ async function structuredCloseMaterialIntent(input) {
       await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
     } else if (correctsReason) {
       await correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence);
+    } else if (completesReason) {
+      reasonAcknowledgement = await completePendingReplacementReason(db, draft, prior, order, rawText, advance, evidence);
     } else if (registeredQuantity) {
       await correctRegisteredReplacementQuantity(db, draft, order, quantityEvidence?.material ?? rawText, advance, evidence);
     } else if (correctsPending) {
@@ -2213,10 +2251,11 @@ async function structuredCloseMaterialIntent(input) {
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
     }
-    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity || correctsReason) && completeCloseDraft(draft);
+    draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity || correctsReason || completesReason) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
     await db.commit();
-    return { message: guideSummary(order, draft, draft.suggestedLocation), draft,
+    const summary = guideSummary(order, draft, draft.suggestedLocation);
+    return { message: reasonAcknowledgement ? `${reasonAcknowledgement}\n\n${summary}` : summary, draft,
       ...(recoveredOriginDiscard ? { materialDraftRecovery: 'negated-lot-origin' }
         : recoveredOriginVerified ? { materialDraftRecovery: 'verified-new-lot-origin' }
         : registeredQuantity && correctsPending ? { materialDraftRecovery: 'registered-replacement-quantity' }

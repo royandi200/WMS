@@ -416,6 +416,52 @@ test('consultar otros lotes de la partida registrada conserva B11 y solo cambia 
   assert.ok(db.writes.every(sql => /INSERT INTO produccion_cierre_borradores/u.test(sql)));
 });
 
+test('una respuesta de causa completa el insumo en curso y muestra los lotes del siguiente sin elegirlos', async () => {
+  const liner = { sku: '00035-LNTP60', producto: 'Liners', cantidad: 2, unidad: 'und', lote: '2026-10-07-Liner',
+    ubicacion: 'A14', motivo: null, validatedLotKey: '00035-LNTP60|2|2026-10-07-Liner|A14' };
+  const tarros = { sku: '00006-TRP', producto: 'Tarros', cantidad: 2, unidad: 'und', lote: null, ubicacion: null, motivo: null };
+  const initialDraft = { orderId: 113, conforming: 20, waste: 0, reason: null, location: 'D3',
+    materials: [], materialPending: liner, materialQueue: [tarros], materialsAnswered: false, reviewShown: false };
+  const replacementOptions = [{ lote: 'TARRO-QA', ubicacion: 'A11', disponible: 12 }];
+  const makeDb = (draft = initialDraft, extra = {}) => fakeDb({ orderId: 113, planned: 20, initialDraft: draft,
+    withTarros: true, replacementOptions, ...extra });
+  const db = makeDb();
+  const intention = 'INFORMAR_MOTIVO_REPOSICION_PENDIENTE';
+  const phrase = 'la causa fue por mal manejo';
+  const send = ({ connection = db, text = phrase, motivo = 'mal manejo', extra = {} } = {}) => advanceCloseGuide({
+    db: connection, userId: 7, implicitContext: true, rawText: text, params: { avance_materiales: {
+      intencion: intention, motivo, evidencia: text, ...extra,
+    } },
+  });
+  await assert.rejects(send({ motivo: 'desgaste' }), /motivo correcto/u);
+  await assert.rejects(send({ text: 'No fue por mal manejo.' }), /motivo correcto/u);
+  await assert.rejects(send({ text: '2', motivo: '2' }), /motivo correcto/u);
+  await assert.rejects(send({ extra: { producto: 'Liners' } }), /datos de la reposición/u);
+  await assert.rejects(send({ connection: makeDb({ ...initialDraft, materialPending: { ...liner, lote: null } }) }), /esperando solo su causa/u);
+  await assert.rejects(send({ connection: makeDb({ ...initialDraft, materialPending: { ...liner, motivo: 'ruptura' } }) }), /esperando solo su causa/u);
+  await assert.rejects(send({ connection: makeDb({ ...initialDraft, materials: [liner] }) }), /Ya hay una partida/u);
+  const unavailable = makeDb(initialDraft, { invalidLots: [liner.lote] });
+  await assert.rejects(send({ connection: unavailable }), /No cambié el borrador/u);
+  assert.equal(unavailable.writes.length, 0);
+  assert.equal(db.writes.length, 0);
+
+  const saved = await send();
+  assert.equal(saved.materialIntent, intention);
+  assert.deepEqual(saved.draft.materials, [{ ...liner, motivo: 'mal manejo' }]);
+  assert.deepEqual(saved.draft.materialPending, tarros);
+  assert.deepEqual(saved.draft.materialQueue, []);
+  assert.deepEqual(saved.draft.materialChoice.options.map(option => option.lote), ['TARRO-QA']);
+  assert.equal(saved.draft.materialChoice.sku, tarros.sku);
+  assert.equal(saved.draft.materialsAnswered, false);
+  assert.equal(saved.draft.conforming, 20);
+  assert.equal(saved.draft.waste, 0);
+  assert.equal(saved.draft.location, 'D3');
+  assert.match(saved.message, /^Registré la causa de Liners: mal manejo\.[\s\S]+TARRO-QA/u);
+  assert.equal(saved.params, undefined);
+  await assert.rejects(send(), /esperando solo su causa/u);
+  assert.equal(db.writes.length, 1);
+});
+
 test('la corrección de motivo aplica solo la causa afirmada que envía BBC', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'tapas-l-l-23',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|tapas-l-l-23|B11' };
