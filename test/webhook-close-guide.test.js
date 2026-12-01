@@ -138,6 +138,50 @@ async function invoke(action, text, params = {}, transportText = text, serialize
   return res;
 }
 
+test('consultar el borrador por OP ID retoma el contexto sin modificar el borrador ni el inventario', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'Muéstrame el borrador de cierre de la OP ID 103';
+  const params = { ver_borrador: true, id_orden: 103 };
+  const initial = JSON.stringify({ orderId: 103, conforming: 8, waste: 2, wasteClassified: true,
+    reason: 'sello incompleto', location: 'C2', materials: [], materialsAnswered: true, reviewShown: true });
+  closeDraft = initial;
+  lastWorkflowAction = null;
+  try {
+    writes.length = 0;
+    const result = await invoke(action, phrase, params, phrase, true);
+    assert.equal(result.body.ok, true, result.body.message);
+    assert.equal(result.body.context.close_draft_viewed, true);
+    assert.equal(result.body.context.inventory_changed, false);
+    assert.equal(closeDraft, initial);
+    const log = writes.find(entry => /INSERT INTO webhook_logs/u.test(entry.sql) && entry.params.at(-1) === 'PROCESSED');
+    assert.equal(log?.params[1], action);
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:produccion_cierre_borradores|stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+
+    user.rol_nombre = 'alistador';
+    writes.length = 0;
+    const denied = await invoke(action, phrase, params, phrase, true);
+    assert.equal(denied.body.ok, false);
+    assert.match(denied.body.message, /No tienes permiso para consultar/u);
+    assert.equal(writes.some(entry => /FROM produccion_cierre_borradores/u.test(entry.sql)), false);
+
+    user.rol_nombre = 'admin';
+    lastWorkflowAction = log.params[1];
+    writes.length = 0;
+    const evidencia = 'quedaron nueve tarros en buen estado, no ocho';
+    const correction = `Ya revisé el conteo: ${evidencia}. Con ese cambio, da por cerrada la orden.`;
+    const edited = await invoke(action, correction, { reporte_cierre: { terminado: { conformes: 9, evidencia } } });
+    assert.equal(edited.body.ok, true, edited.body.message);
+    assert.equal(edited.body.context.inventory_changed, false);
+    assert.equal(JSON.parse(closeDraft).conforming, 9);
+    assert.match(edited.body.mensaje, /confirmo cierre OP ID 103/u);
+    assert.equal(writes.some(entry => /(?:INSERT INTO|UPDATE) (?:stock|lots|kardex|mermas|ordenes_produccion)\b/u.test(entry.sql)), false);
+  } finally {
+    user.rol_nombre = 'admin';
+    closeDraft = null;
+    lastWorkflowAction = null;
+  }
+});
+
 test('un cierre incompleto devuelve la pregunta y finaliza la bandeja antes de cerrar DB', async () => {
   writes.length = 0;
   closeDraft = null;

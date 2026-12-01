@@ -105,6 +105,34 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   };
 }
 
+test('consultar un borrador por ID solo muestra el borrador vigente del mismo operador', async () => {
+  const initialDraft = { orderId: 113, conforming: 17, waste: 2, reason: 'la tapa no selló',
+    wasteClassified: true, location: 'C2', materials: [], materialsAnswered: true, reviewShown: true };
+  const db = fakeDb({ orderId: 113, planned: 20, initialDraft });
+  const text = 'Muéstrame el borrador de cierre de la OP ID 113';
+  const send = (rawText = text, params = { ver_borrador: true, id_orden: 113 }, connection = db) =>
+    advanceCloseGuide({ db: connection, userId: 7, rawText, params, implicitContext: false });
+  for (const [message, fields] of [['Muéstrame el borrador', undefined], ['Confirmo cierre OP ID 113', undefined],
+    [text, { ver_borrador: true, id_orden: 113, editar_borrador: true }],
+    [text, { ver_borrador: true, id_orden: 113, confirmar_cierre: true }],
+    [text, { ver_borrador: false, id_orden: 113 }]]) {
+    await assert.rejects(send(message, fields), /sin incluir cambios ni confirmación/u);
+  }
+  await assert.rejects(send(text, { ver_borrador: true, id_orden: 114 }), /no coincide con el audio/u);
+  await assert.rejects(send('Ver borrador OP ID 114', { ver_borrador: true, id_orden: 114 }), /No tienes un borrador/u);
+  const noDraft = fakeDb({ orderId: 113 });
+  await assert.rejects(send(text, undefined, noDraft), /No tienes un borrador/u);
+  assert.equal(noDraft.queries.some(sql => /FROM ordenes_produccion op/u.test(sql)), false);
+  for (const message of [text, 'Volvamos al resumen del borrador de la OP 113']) {
+    const result = await send(message);
+    assert.equal(result.closeDraftViewed, true);
+    assert.equal(result.params, undefined);
+    assert.match(result.message, /17 und[\s\S]+no lo edité ni cerré la orden/u);
+    assert.doesNotMatch(result.message, /confirmo cierre OP/u);
+  }
+  assert.equal(db.writes.length, 0);
+});
+
 test('el LLM distingue daño de insumo y consulta por ubicación sin depender del verbo ni elegir un lote', async () => {
   const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
     orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',

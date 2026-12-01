@@ -1406,7 +1406,7 @@ function quantityVerificationMessage(orderId, item) {
   return `🏭 *OP ID ${orderId} — cantidad de reposición por verificar*\n\n¿Cuántas ${item.unidad || 'und'} de ${item.producto} repusiste? Dime la cantidad cuando la hayas comprobado. No usaré la cantidad anterior para sugerir lotes o cerrar la OP.`;
 }
 
-function guideSummary(order, draft, locationHint) {
+function guideSummary(order, draft, locationHint, { consultation = false } = {}) {
   if (draft.materialPending?.quantityNeedsVerification) return quantityVerificationMessage(order.id, draft.materialPending);
   if (draft.materialPending?.discardedOrigin) return originVerificationMessage(order.id, draft.materialPending);
   // Igual que en alistamiento, una elección activa muestra solo sus opciones.
@@ -1449,7 +1449,8 @@ function guideSummary(order, draft, locationHint) {
     if (difference !== 0) lines.push('', `Diferencia frente al plan: ${difference} und. Verifica este dato.`);
     lines.push('', 'Si repusiste otro SKU, lote o ubicación, repórtalo antes de confirmar; te mostraré sus lotes por separado.');
     lines.push('', ...closeCorrectionHelp(draft));
-    lines.push(`Revisa el resumen. Si está correcto, responde *confirmo cierre OP ID ${order.id}*.`);
+    lines.push(consultation ? 'Solo consultaste el borrador; no lo edité ni cerré la orden.'
+      : `Revisa el resumen. Si está correcto, responde *confirmo cierre OP ID ${order.id}*.`);
     lines.push('', 'Este borrador no cierra la OP ni modifica inventario.');
     return lines.join('\n');
   }
@@ -2284,9 +2285,24 @@ async function editCloseDraft(input) {
   }
 }
 
+async function viewCloseDraft(db, userId, rawText, params) {
+  const error = 'Indica el OP ID del borrador que quieres consultar, sin incluir cambios ni confirmación.';
+  checkDraftFields(params, ['ver_borrador', 'id_orden'], error);
+  if (params.ver_borrador !== true || confirmationAttempt(rawText)) throw guideError(error);
+  const orderId = closeOrderReference(rawText, params);
+  if (!orderId || referenceKey(params.id_orden) !== orderId) throw guideError(error);
+  const draft = await pendingCloseDraft(db, userId);
+  if (draft?.orderId !== orderId) throw guideError(`No tienes un borrador de cierre vigente para OP ID ${orderId}. No se modificó nada.`);
+  const order = await loadOrder(db, orderId);
+  if (order.estado !== 'EN_PROCESO') throw guideError(`La OP ID ${orderId} ya no está en proceso. No se modificó nada.`);
+  return { message: guideSummary(order, draft, draft.suggestedLocation, { consultation: true }),
+    closeDraftViewed: true };
+}
+
 async function advanceCloseGuide({ db, userId, from, rawText, params = {}, implicitContext = false,
   requiredDraftOrderId = null, recoveredEnvelope = false }) {
   rawText = closeUtterance(rawText);
+  if (Object.hasOwn(params, 'ver_borrador')) return viewCloseDraft(db, userId, rawText, params);
   if (Object.hasOwn(params, 'reporte_cierre') || (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion'))) {
     return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext, recoveredEnvelope });
   }

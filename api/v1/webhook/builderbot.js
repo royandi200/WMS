@@ -1734,7 +1734,8 @@ module.exports = async (req, res) => {
     const structuredCountQuestion = action === 'CERRAR_ORDEN_PRODUCCION'
       && params.editar_borrador === true && params.aclarar === 'conteo_conformes';
     let replacementCountRecovery;
-    if (['CERRAR_ORDEN_PRODUCCION', 'SOLICITAR_CIERRE_PRODUCCION', 'BUSCAR_LOTES', 'REPORTE_MERMA', 'UNKNOWN', 'MODO_CHARLA'].includes(action)
+    if (!Object.hasOwn(params, 'ver_borrador')
+      && ['CERRAR_ORDEN_PRODUCCION', 'SOLICITAR_CIERRE_PRODUCCION', 'BUSCAR_LOTES', 'REPORTE_MERMA', 'UNKNOWN', 'MODO_CHARLA'].includes(action)
       && hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE)) {
       const independentText = currentUserText(rawBody, {}, { allowParams: false });
       const countText = independentText || contractUserText;
@@ -1773,6 +1774,7 @@ module.exports = async (req, res) => {
         recoveredEnvelope: envelope.closeJson === 'trailing-brace' });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const context = { inventory_changed: false,
+        ...(result.closeDraftViewed ? { close_draft_viewed: true } : {}),
         ...(result.closeReport ? { close_report: true } : {}),
         ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
         ...(result.materialDraftRecovery ? { close_material_recovery: result.materialDraftRecovery } : {}),
@@ -1783,6 +1785,14 @@ module.exports = async (req, res) => {
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);
     };
+
+    if (Object.hasOwn(params, 'ver_borrador')) {
+      if (action !== 'CERRAR_ORDEN_PRODUCCION') throw draftInputError('Indica qué borrador de cierre quieres consultar.');
+      if (!hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE)) {
+        throw draftInputError('No tienes permiso para consultar este borrador de cierre.');
+      }
+      return await handleCloseDraft(currentUserText(rawBody, {}, { allowParams: false }));
+    }
 
     if (replacementCountRecovery) {
       return await handleCloseDraft(replacementCountRecovery.text, replacementCountRecovery.source);

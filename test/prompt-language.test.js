@@ -64,6 +64,7 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Cantidad de una reposición con lote ya registrado[^\n]+"intencion":"CORREGIR_CANTIDAD_REPOSICION_REGISTRADA","producto":"tapas","cantidad":2[^\n]+No envíes lote, ubicación, motivo/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Buscar y elegir otro lote de una partida registrada[^\n]+"intencion":"BUSCAR_LOTES","producto":"tapas","ubicacion":"B11"[^\n]+`ELEGIR_LOTE_REPOSICION`[^\n]+nunca confirma el cierre/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: corregir solo el motivo[^\n]+"intencion":"CORREGIR_MOTIVO_REPOSICION_REGISTRADA","producto":"tapas","motivo":"la rosca venía deformada"[^\n]+No pidas cantidad/u);
+  assert.match(prompt.split('## Variables de BuilderBot')[0], /Prioridad: consultar o retomar el borrador de cierre[^\n]+"params":\{"ver_borrador":true,"id_orden":113\}[^\n]+No envíes `aclarar`, `editar_borrador`/u);
   const combinedRule = prompt.split('\n').find(line => line.startsWith('**Prioridad: corregir juntos los conformes'));
   const sample = JSON.parse(combinedRule.match(/`(\{"reporte_cierre":.*?\})`/u)[1]).reporte_cierre;
   assert.equal(sample.terminado.conformes, 17);
