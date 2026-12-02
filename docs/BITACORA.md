@@ -109,6 +109,15 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
   (reemplazo y ambos ceros). La suite final local pasó 930 pruebas. No se desplegó ni se cambió
   BuilderBot en este lote. El cambio de lote físico de embalaje queda separado porque el bloqueo
   debe respetarse también en el dashboard.
+- Publicación autorizada de `3eda413` en `main`, con comprobación Vercel exitosa, seguida
+  de Entrada y Voz en el bot de pruebas. A06 inicialmente puso `CONSULTAR_REPARTO` como acción
+  principal (log `23830`); se aclaró el JSON anidado en ambos prompts. El reintento `23832`
+  retomó la partida 3 de la OP 121 sin ID, con siete reservas intactas y sin inicio ni consumo.
+- La consulta corta de lote de las gomas aparecía como cierre (`23842`) y después como charla
+  (`23844`), aunque el WMS pudo recuperar el alistamiento. La variante sobre la etiqueta sí
+  llegó estructurada (`23846`). El ajuste separa la intención de consultar lotes de la fase:
+  `CONSULTAR_LOTES_INSUMO` entrega alias y evidencia; el WMS comprueba rol, flujo reciente y
+  sesión vigente antes de mostrar opciones. No cambia reservas ni autoriza confirmaciones.
 
 ### 2026-12-01
 - WhatsApp pide las cajas y tapas realmente usadas, incluido cero, antes de la confirmación final.

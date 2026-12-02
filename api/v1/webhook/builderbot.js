@@ -708,19 +708,129 @@ async function saveLog(db, { from, action, priority, payload, response, status }
   ).catch(() => {});
 }
 
-async function lastProcessedWorkflowAction(db, from) {
+const LOT_LOOKUP_ACTION = 'CONSULTAR_LOTES_INSUMO';
+const PICK_WORKFLOW_ACTION = 'CONFIRMAR_MATERIALES_PRODUCCION';
+const CLOSE_WORKFLOW_ACTION = 'CERRAR_ORDEN_PRODUCCION';
+
+async function lastProcessedWorkflowAction(db, from, { includeOtherWorkflows = false } = {}) {
   if (!from) return null;
+  const workflowFilter = includeOtherWorkflows
+    ? `action NOT IN ('MODO_CHARLA', 'UNKNOWN', '${LOT_LOOKUP_ACTION}')
+        AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(response, '$.duplicate')), 'false') <> 'true'`
+    : `action IN ('CONFIRMAR_MATERIALES_PRODUCCION',
+          'PREPARAR_RECEPCION_OC', 'AVANZAR_RECEPCION_GUIADA_OC',
+          'CONFIRMAR_RECEPCION_OC', 'PREPARAR_RECEPCION_MAQUILA',
+          'CONFIRMAR_RECEPCION_MAQUILA', 'CERRAR_ORDEN_PRODUCCION')`;
   const [rows] = await db.execute(
     `SELECT action FROM webhook_logs
       WHERE from_phone = ? AND status = 'PROCESSED'
-        AND action IN ('CONFIRMAR_MATERIALES_PRODUCCION',
-          'PREPARAR_RECEPCION_OC', 'AVANZAR_RECEPCION_GUIADA_OC',
-          'CONFIRMAR_RECEPCION_OC', 'PREPARAR_RECEPCION_MAQUILA',
-          'CONFIRMAR_RECEPCION_MAQUILA', 'CERRAR_ORDEN_PRODUCCION')
+        AND ${workflowFilter}
         AND created_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
       ORDER BY id DESC LIMIT 1`, [from]
   );
   return rows[0]?.action || null;
+}
+
+function lotLookupError(code, message) {
+  return Object.assign(draftInputError(message), { code });
+}
+
+function lotLookupInput(rawBody, info, action) {
+  const invalid = 'Envía solo la consulta de lotes, con el nombre del insumo tal como lo dijiste.';
+  const actions = [info['@ction'], info.action, rawBody['@ction'], rawBody.action];
+  if (action !== LOT_LOOKUP_ACTION || actions.some(value => value != null && value !== LOT_LOOKUP_ACTION)) {
+    throw draftInputError(invalid);
+  }
+  const readParams = params => {
+    checkDraftFields(params, ['consulta_lotes_insumo'], invalid);
+    const lookup = params.consulta_lotes_insumo;
+    checkDraftFields(lookup, ['producto', 'evidencia'], invalid);
+    return lookup;
+  };
+  const lookup = readParams(info.params);
+  if (info !== rawBody && Object.hasOwn(rawBody, 'params')) {
+    const outer = readParams(rawBody.params);
+    if (outer.producto !== lookup.producto || outer.evidencia !== lookup.evidencia) {
+      throw draftInputError(invalid);
+    }
+  }
+
+  const text = currentUserText(rawBody, {}, { allowParams: false }).trim().normalize('NFC');
+  const conflictingText = [rawBody, info].some(source => ['body', 'text', 'query'].some(key => {
+    const value = source[key];
+    if (typeof value !== 'string' || !value.trim() || documentEventMessage(value)) return false;
+    const copy = currentUserText(rawBody, { [key]: value }, { allowParams: false });
+    return copy.trim().normalize('NFC') !== text;
+  }));
+  if (!text || documentEventMessage(text) || conflictingText) {
+    throw lotLookupError('LOT_LOOKUP_TEXT_MISMATCH', 'No pude comprobar el mensaje original de la consulta.');
+  }
+
+  const product = typeof lookup.producto === 'string' ? lookup.producto.trim().normalize('NFC') : '';
+  const evidence = typeof lookup.evidencia === 'string' ? lookup.evidencia.trim().normalize('NFC') : '';
+  assertDraftEvidence(text, evidence);
+  if (product.length > 200 || !/[\p{L}\p{N}]/u.test(product)) throw draftInputError(invalid);
+  const escaped = product.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const alias = new RegExp(`(?<![\\p{L}\\p{N}_-])${escaped}(?![\\p{L}\\p{N}_-])`, 'giu');
+  // Check the alias boundaries in the original text, not in a clipped quote.
+  const grounded = [...text.matchAll(alias)].some(({ index }) => {
+    const start = text.lastIndexOf(evidence, index);
+    return start >= 0 && index + product.length <= start + evidence.length;
+  });
+  if (!grounded) throw draftInputError(invalid);
+  return { text, product, evidence };
+}
+
+async function assertLotLookupOrder(db, text, orderId) {
+  const spokenId = closeOrderReference(text);
+  const codes = [...new Set(explicitReferences(text).filter(reference => typeof reference === 'string'))];
+  const otherReferences = typedReceptionReferences(text).length;
+  if (otherReferences || codes.length > 1 || (spokenId !== null && spokenId !== orderId)) {
+    throw lotLookupError('LOT_LOOKUP_REFERENCE_MISMATCH', 'La referencia no corresponde al contexto de la consulta. Retoma el flujo correcto.');
+  }
+  if (codes.length) {
+    const [[order]] = await db.execute('SELECT codigo_orden FROM ordenes_produccion WHERE id = ?', [orderId]);
+    if (String(order?.codigo_orden || '').toUpperCase() !== codes[0]) {
+      throw lotLookupError('LOT_LOOKUP_REFERENCE_MISMATCH', 'El código de OP no coincide con el contexto de la consulta.');
+    }
+  }
+}
+
+async function resolveLotLookup({ db, from, userId, userRoles, lookup }) {
+  const lastAction = await lastProcessedWorkflowAction(db, from, { includeOtherWorkflows: true });
+  const isPick = lastAction === PICK_WORKFLOW_ACTION;
+  const isClose = lastAction === CLOSE_WORKFLOW_ACTION;
+  if (!isPick && !isClose) {
+    throw lotLookupError('LOT_LOOKUP_CONTEXT_REQUIRED',
+      '¿Quieres consultar lotes del alistamiento o del cierre? Retoma ese flujo antes de pedir los lotes.');
+  }
+  if (!hasCapability(userRoles, isPick ? CAPABILITIES.PRODUCTION_PICK : CAPABILITIES.PRODUCTION_CLOSE)) {
+    throw lotLookupError('RBAC_DENIED', 'No tienes permiso para consultar lotes en ese flujo.');
+  }
+  const active = isPick ? await pendingPickReview(db, userId) : await pendingCloseDraft(db, userId);
+  const orderId = Number(isPick ? active?.order_id : active?.orderId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    throw lotLookupError('LOT_LOOKUP_CONTEXT_REQUIRED', isPick
+      ? 'Revisa primero los materiales de la OP que quieres alistar.'
+      : 'Retoma primero el borrador de cierre pendiente de la OP.');
+  }
+  const { text, product, evidence } = lookup;
+  await assertLotLookupOrder(db, text, orderId);
+
+  if (isPick) {
+    const intent = structuredPickIntent({ intencion_alistamiento: {
+      tipo: 'OTRO_LOTE', producto: product, evidencia: evidence,
+    } }, text);
+    const result = await advanceProductionPick({ db, userId, from, rawText: text, intent, requiredReviewOrderId: orderId });
+    return { message: result.message, resolvedAction: lastAction,
+      context: { picking_intent: { source: 'BBC_STRUCTURED', kind: 'lot',
+        ...(result.resolvedKind && result.resolvedKind !== 'lot' ? { resolved_kind: result.resolvedKind } : {}) } } };
+  }
+  const result = await advanceCloseGuide({ db, userId, rawText: text, implicitContext: true,
+    params: { id_orden: orderId, avance_materiales: { intencion: 'BUSCAR_LOTES', producto: product, evidencia: evidence } },
+  });
+  return { message: result.message, resolvedAction: lastAction,
+    context: { close_material_intent: result.materialIntent, close_material_source: 'BBC_STRUCTURED' } };
 }
 
 function guidedReceptionContext(result) {
@@ -1624,6 +1734,7 @@ module.exports = async (req, res) => {
   let action     = envelope.closeJson === 'rejected' ? 'CERRAR_ORDEN_PRODUCCION'
     : info['@ction'] || info.action || rawBody['@ction'] || rawBody.action || 'UNKNOWN';
   let params     = info.params || {};
+  const hasContextualLotLookup = action === LOT_LOOKUP_ACTION || Object.hasOwn(params, 'consulta_lotes_insumo');
   const hasStructuredPickIntent = Object.hasOwn(params, 'intencion_alistamiento');
   const hasStructuredPackagingIntent = Object.hasOwn(params, 'intencion_embalaje');
   const priority = info.priority || 'baja';
@@ -1631,7 +1742,7 @@ module.exports = async (req, res) => {
   const contractUserText = getContractUserText(rawBody, info);
   const responseContext = {};
 
-  if (!hasStructuredPickIntent && !hasStructuredPackagingIntent
+  if (!hasContextualLotLookup && !hasStructuredPickIntent && !hasStructuredPackagingIntent
     && (action === 'UNKNOWN' || action === 'accion_correspondiente') && rawText) {
     action = 'MODO_CHARLA';
     params = {
@@ -1646,7 +1757,8 @@ module.exports = async (req, res) => {
   // Si BuilderBot no pudo extraer una acción estructurada (UNKNOWN o
   // MODO_CHARLA), intentamos detectar aprobación/rechazo en el texto
   // libre del mensaje original antes de entrar al switch.
-  if (!hasStructuredPickIntent && !hasStructuredPackagingIntent && (action === 'UNKNOWN' || action === 'MODO_CHARLA')) {
+  if (!hasContextualLotLookup && !hasStructuredPickIntent && !hasStructuredPackagingIntent
+    && (action === 'UNKNOWN' || action === 'MODO_CHARLA')) {
     const detectado = parsearAprobacionNatural(rawText);
     if (detectado) {
       console.log(`[webhook] 🔄 Redirigiendo "${action}" → "${detectado.action}" por lenguaje natural`);
@@ -1731,6 +1843,25 @@ module.exports = async (req, res) => {
       const body = { ok: false, message: msg, mensaje: msg, error: 'INVALID_CLOSE_ENVELOPE',
         context: { inventory_changed: false } };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+      return await finalizeHandledResponse(body);
+    }
+
+    if (hasContextualLotLookup) {
+      let resolved;
+      try {
+        const lookup = lotLookupInput(rawBody, info, action);
+        resolved = await resolveLotLookup({ db, from, userId: user.id, userRoles, lookup });
+      } catch (error) {
+        if (![404, 409].includes(error.status)) throw error;
+        const body = { ok: false, message: error.message, mensaje: error.message,
+          error: error.code || 'LOT_LOOKUP_REJECTED', context: { inventory_changed: false } };
+        await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+        return await finalizeHandledResponse(body);
+      }
+      action = resolved.resolvedAction;
+      const body = { ok: true, message: resolved.message, mensaje: resolved.message,
+        context: { ...resolved.context, lot_lookup: { source: 'BBC_STRUCTURED', action }, inventory_changed: false } };
+      await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);
     }
 

@@ -86,3 +86,38 @@ test('WMS classifier prioritizes a new replenishment and an uncertain material c
   assert.match(priority, /nuevo reporte de una búsqueda de lote[^\n]*REGISTRAR_REPOSICION[^\n]*aun si pide ayuda para cotejar el lote/u);
   assert.match(priority, /cantidad de insumo por verificar[^\n]*CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]*no uses `conteo_conformes`/u);
 });
+
+test('log 23830: the split inquiry is a nested picking intent, not a webhook action', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const line = prompt.split(/\r?\n/u).find(value => value.startsWith('`{"kw":"g0m@s"')
+    && value.includes('"tipo":"CONSULTAR_REPARTO"'));
+  assert.ok(line);
+  const envelope = JSON.parse(line.slice(1, -1));
+  assert.equal(envelope['@ction'], 'CONFIRMAR_MATERIALES_PRODUCCION');
+  assert.deepEqual(Object.keys(envelope.params), ['intencion_alistamiento']);
+  const { tipo, partida, evidencia } = envelope.params.intencion_alistamiento;
+  assert.equal(tipo, 'CONSULTAR_REPARTO');
+  assert.equal(partida, 3);
+  assert.ok(envelope.body.includes(evidencia));
+  assert.equal(envelope.body, envelope.text);
+  assert.equal(envelope.body, envelope.query);
+});
+
+test('logs 23834 and 23842: let the WMS resolve context for a lot query with no explicit phase', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const priority = prompt.split('**Prioridad: consulta de lote de un insumo sin mencionar el flujo.**')[1]
+    ?.split('**Prioridad en cierre:')[0];
+  assert.ok(priority);
+  assert.match(priority, /El WMS recupera la fase vigente del mismo operador/u);
+  assert.match(priority, /No uses `MODO_CHARLA` solo porque falte la fase/u);
+  assert.match(priority, /CONFIRMAR_MATERIALES_PRODUCCION[^\n]*OTRO_LOTE[^\n]*CERRAR_ORDEN_PRODUCCION[^\n]*BUSCAR_LOTES/u);
+  assert.match(priority, /Si el mensaje menciona explícitamente ambos flujos sin distinguir cuál[^\n]*pregunta sin enviar una acción operativa/u);
+  const line = priority.split(/\r?\n/u).find(value => value.startsWith('`{"kw":"g0m@s"'));
+  assert.ok(line);
+  const envelope = JSON.parse(line.slice(1, -1));
+  assert.equal(envelope['@ction'], 'CONSULTAR_LOTES_INSUMO');
+  assert.equal(envelope.body, envelope.text);
+  assert.equal(envelope.body, envelope.query);
+  assert.deepEqual(envelope.params, { consulta_lotes_insumo: { producto: 'gomas', evidencia: envelope.body } });
+  assert.match(priority, /tapas blancas[^\n]*usa la consulta neutral si no menciona la fase/u);
+});

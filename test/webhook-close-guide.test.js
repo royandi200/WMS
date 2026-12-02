@@ -5,6 +5,7 @@ const path = require('node:path');
 const dbPath = path.resolve(__dirname, '../api/_lib/db.js');
 const writes = [];
 let closeDraft = null;
+let closeDraftUserId = 7;
 let latestStartedNotice = null;
 let latestReleasedNotice = null;
 let lastWorkflowAction = null;
@@ -27,7 +28,7 @@ require.cache[dbPath] = {
         if (/SELECT GET_LOCK\(/u.test(sql)) return [[{ acquired: 1 }]];
         if (/FROM usuarios u\s+LEFT JOIN roles r/u.test(sql)) return [[user]];
         if (/FROM bodegas WHERE activa = 1/u.test(sql)) return [[{ id: 1 }]];
-        if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft
+        if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft && closeDraftUserId === params[0]
           ? [{ payload_json: closeDraft }] : []];
         if (dispatchPackagingDraft && /FROM despacho_embalaje_borradores/u.test(sql)) return [[{
           tipo: 'SIIGO', referencia_id: 74, payload_json: JSON.stringify(dispatchPackagingDraft),
@@ -56,7 +57,7 @@ require.cache[dbPath] = {
             estado: 'APROBADA', fase: 'F0', producto_sku: '00102-PTASH60',
             producto_nombre: 'ASHWAGANDHA X 60' }]];
         if (pickAllocations && /FROM produccion_material_lotes pml/u.test(sql)) return [pickAllocations.map(row => ({ ...row }))];
-        if (pickAllocations && /FROM stock s/u.test(sql) && /JOIN lots l/u.test(sql)) {
+        if (pickAllocations && /FROM stock s/u.test(sql) && /JOIN lots l ON l\.lpn/u.test(sql)) {
           const stocks = [{ id: 12, lote: 'R5-260923-TRP', ubicacion_id: 2,
             ubicacion: 'A10', cantidad: 10, reservada: 0, status: 'DISPONIBLE', vence: null },
           { id: 13, lote: 'R7-260927-TRP', ubicacion_id: 2, ubicacion: 'A10',
@@ -96,6 +97,11 @@ require.cache[dbPath] = {
         if (/FROM produccion_materiales pm JOIN productos/u.test(sql)) return [[{
           producto_id: 6, unidad: 'und', sku: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO',
         }]];
+        if (pickAllocations && /FROM producto_aliases pa/u.test(sql) && params[0] === 'gomas') {
+          const row = pickAllocations.find(item => item.sku === 'GOMAS-QA');
+          if (row) return [[{ id: row.producto_id, siigo_code: row.sku, nombre: row.producto,
+            unit_label: row.unidad, alias: 'gomas' }]];
+        }
         if (pickAllocations && /FROM producto_aliases pa/u.test(sql)
           && params[0] === 'tarros') return [[{
             id: 6, siigo_code: '00006-TRP', nombre: 'TARRO CUADRADO x 60',
@@ -125,7 +131,9 @@ require.cache[dbPath] = {
           pickReview = { userId: params[0], orderId: params[1], hash: params[2], choice: params[3] };
           return [{ affectedRows: 1 }];
         }
-        if (/INSERT INTO produccion_cierre_borradores/u.test(sql)) closeDraft = params[2];
+        if (/INSERT INTO produccion_cierre_borradores/u.test(sql)) {
+          [closeDraftUserId, , closeDraft] = params;
+        }
         if (/^\s*INSERT/u.test(sql)) return [{ insertId: 101, affectedRows: 1 }];
         if (/^\s*UPDATE/u.test(sql)) return [{ affectedRows: 1 }];
         return [[]];
@@ -2100,5 +2108,146 @@ test('una referencia OPIV aislada no abre cierre desde el rol de alistamiento', 
   } finally {
     user.rol_nombre = 'admin';
     latestStartedNotice = null;
+  }
+});
+
+test('CONSULTAR_LOTES_INSUMO respeta el último flujo y solo propone alternativas', async t => {
+  const action = 'CONSULTAR_LOTES_INSUMO';
+  const picking = { workflow: 'CONFIRMAR_MATERIALES_PRODUCCION', producto: 'gomas',
+    text: 'Quiero cambiar el lote de las gomas.' };
+  const closing = { workflow: 'CERRAR_ORDEN_PRODUCCION', producto: 'tapas',
+    text: '¿Qué otros lotes hay para las tapas?' };
+  const allocations = [{ id: 501, produccion_material_id: 10, stock_id: 12, lote: 'R5-260923-TRP',
+    ubicacion_id: 2, cantidad_reservada: 7, producto_id: 6, unidad: 'und', bodega_id: 1,
+    sku: 'GOMAS-QA', producto: 'GOMAS QA', ubicacion: 'A10' }];
+  const draft = { orderId: 103, conforming: 9, waste: 1, wasteClassified: true, reason: 'sello roto',
+    location: 'C2', materialsAnswered: true, reviewShown: false, lotValidationMessage: null,
+    materials: [{ sku: '00001-TPBI', producto: 'Tapas', cantidad: 2, unidad: 'und',
+      lote: 'TAPA-ACTUAL', ubicacion: 'A8', motivo: 'ruptura' }] };
+  const initialDraft = JSON.stringify(draft);
+  const send = ({ text, producto }, extra = {}, nested = {}, transportText = text) => invoke(action, text,
+    { consulta_lotes_insumo: { producto, evidencia: text, ...nested }, ...extra }, transportText, true);
+  const assertOnlyBusinessWrites = allowed => {
+    const mutations = writes.map(({ sql }) => sql.trim().replace(/\s+/gu, ' '))
+      .filter(sql => /^(?:INSERT|UPDATE|DELETE|REPLACE)\b/iu.test(sql))
+      .filter(sql => !/^(?:INSERT INTO|UPDATE) webhook_(?:logs|ingress_inbox|ingress_dedupe)\b/iu.test(sql));
+    assert.deepEqual(mutations.filter(sql => !allowed?.test(sql)), []);
+  };
+  const setRole = role => {
+    user.rol_nombre = role;
+    user.roles = [role];
+  };
+
+  try {
+    setRole('operario');
+    pickReview = null;
+    pickAllocations = structuredClone(allocations);
+    await invoke(picking.workflow, 'Revisa materiales OP ID 121');
+    assert.equal(pickReview?.orderId, 121, 'el fixture debe crear una revisión de alistamiento real');
+    const review = { ...pickReview };
+    closeLotOptions = [{ lote: 'TAPA-ACTUAL', ubicacion: 'A8', disponible: 30 },
+      { lote: 'TAPA-ALTERNATIVA', ubicacion: 'A8', disponible: 20 }];
+
+    const reset = (workflow, role = 'operario') => {
+      setRole(role);
+      lastWorkflowAction = workflow;
+      pickReview = { ...review };
+      pickAllocations = structuredClone(allocations);
+      closeDraft = initialDraft;
+      closeDraftUserId = user.id;
+      writes.length = 0;
+    };
+
+    await t.test('alistamiento: propone otro lote sin modificar la reserva ni el cierre', async () => {
+      reset(picking.workflow);
+      const { body } = await send(picking);
+      assert.equal(body.ok, true, body.mensaje);
+      assert.equal(body.context.picking_intent.source, 'BBC_STRUCTURED');
+      assert.equal(body.context.picking_intent.kind, 'lot');
+      assert.equal(body.context.lot_lookup.action, picking.workflow);
+      assert.equal(body.context.inventory_changed, false);
+      assert.match(body.mensaje, /R7-260927-TRP/u);
+      assert.deepEqual(pickAllocations, allocations);
+      assert.equal(closeDraft, initialDraft);
+      assertOnlyBusinessWrites(/^(?:INSERT INTO|UPDATE) produccion_alistamiento_revisiones\b/iu);
+    });
+
+    await t.test('conserva el mensaje original si BuilderBot añade encabezado de remitente y hora', async () => {
+      reset(picking.workflow);
+      const decorated = `{name}="Prueba"\n[Wednesday, December 2, 2026 17:25:37]: ${picking.text}`;
+      const { body } = await invoke(action, decorated, { consulta_lotes_insumo: {
+        producto: picking.producto, evidencia: picking.text,
+      } }, picking.text, true);
+      assert.equal(body.ok, true, body.mensaje);
+      assert.equal(body.context.lot_lookup.source, 'BBC_STRUCTURED');
+      assert.equal(body.context.lot_lookup.action, picking.workflow);
+      assert.deepEqual(pickAllocations, allocations);
+      assertOnlyBusinessWrites(/^(?:INSERT INTO|UPDATE) produccion_alistamiento_revisiones\b/iu);
+    });
+
+    await t.test('cierre: BUSCAR_LOTES opera sobre la partida del borrador existente sin cerrarlo', async () => {
+      reset(closing.workflow);
+      const { body } = await send(closing);
+      assert.equal(body.ok, true, body.mensaje);
+      assert.equal(body.context.close_material_intent, 'BUSCAR_LOTES');
+      assert.equal(body.context.lot_lookup.action, closing.workflow);
+      assert.equal(body.context.inventory_changed, false);
+      assert.match(body.mensaje, /TAPA-ALTERNATIVA/u);
+      const { materialChoice, ...unchanged } = JSON.parse(closeDraft);
+      assert.deepEqual(unchanged, draft);
+      assert.equal(closeDraftUserId, user.id);
+      assert.equal(materialChoice.index, 0);
+      assert.deepEqual(materialChoice.options.map(({ lote }) => lote), ['TAPA-ALTERNATIVA']);
+      assert.deepEqual(pickReview, review);
+      assertOnlyBusinessWrites(/^INSERT INTO produccion_cierre_borradores\b/iu);
+    });
+
+    const noBusinessWrite = async (scenario, route, { workflow = route.workflow,
+      role, setup, extra, nested, transportText } = {}) => t.test(scenario, async () => {
+      reset(workflow, role);
+      setup?.();
+      const previousReview = pickReview && { ...pickReview };
+      const previousDraft = closeDraft;
+      const previousOwner = closeDraftUserId;
+      const { body } = await send(route, extra, nested, transportText);
+      assertOnlyBusinessWrites();
+      assert.deepEqual(pickReview, previousReview);
+      assert.deepEqual(pickAllocations, allocations);
+      assert.equal(closeDraft, previousDraft);
+      assert.equal(closeDraftUserId, previousOwner);
+      assert.doesNotMatch(body.mensaje ?? '', /Acci[oó]n desconocida/u);
+      assert.doesNotMatch(body.mensaje ?? '', /R7-260927-TRP|TAPA-ALTERNATIVA/u);
+    });
+
+    const reception = 'AVANZAR_RECEPCION_GUIADA_OC';
+    await noBusinessWrite('alistamiento con revisión ausente', picking, { setup: () => { pickReview = null; } });
+    await noBusinessWrite('alistamiento con revisión ajena', picking, { setup: () => { pickReview.userId++; } });
+    await noBusinessWrite('cierre con borrador ausente', closing, { setup: () => { closeDraft = null; } });
+    await noBusinessWrite('cierre con borrador ajeno', closing, { setup: () => { closeDraftUserId++; } });
+    await noBusinessWrite('alistamiento con rol solo de cierre', picking, { role: 'recepcion_cierre' });
+    await noBusinessWrite('cierre con rol solo de alistamiento', closing, { role: 'alistador' });
+    for (const [name, route] of [['alistamiento', picking], ['cierre', closing]]) {
+      await noBusinessWrite(`${name} desplazado por recepción`, route, { workflow: reception });
+      await noBusinessWrite(`${name} desplazado por despacho`, route, { workflow: 'CONFIRMAR_DESPACHO_SIIGO' });
+      await noBusinessWrite(`${name} con campos de otro flujo`, route, {
+        extra: { avance_cierre: { conformes: 9 } },
+      });
+      await noBusinessWrite(`${name} con un campo extra en la consulta`, route, { nested: { lote: 'QA-LOTE' } });
+      await noBusinessWrite(`${name} con evidencia no literal`, route, {
+        nested: { evidencia: `Muéstrame un lote distinto de ${route.producto}` },
+      });
+      await noBusinessWrite(`${name} con evidencia solo en el sobre de BBC`, route, {
+        transportText: 'Todavía no quiero revisar nada',
+      });
+    }
+  } finally {
+    user.rol_nombre = 'admin';
+    delete user.roles;
+    lastWorkflowAction = null;
+    pickReview = null;
+    pickAllocations = null;
+    closeDraft = null;
+    closeDraftUserId = user.id;
+    closeLotOptions = null;
   }
 });

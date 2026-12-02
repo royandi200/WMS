@@ -788,17 +788,24 @@ async function previewReviewedPickSplit(db, active, explicitId, rawText, intent 
   }
 }
 
-async function advanceProductionPick({ db, userId, from, rawText, intent = null }) {
+async function advanceProductionPick({ db, userId, from, rawText, intent = null, requiredReviewOrderId = null }) {
   const discardProposal = intent?.kind === 'discard-proposal';
   const identifyAllocation = intent?.kind === 'identify-allocation';
   const structuredSplit = intent?.kind === 'split-inquiry';
   const structuredFollowup = discardProposal || identifyAllocation || structuredSplit;
-  if (!structuredFollowup && isPickSplitInquiry(rawText)) return previewPickSplit({ db, userId, rawText });
+  if (requiredReviewOrderId === null && !structuredFollowup && isPickSplitInquiry(rawText)) {
+    return previewPickSplit({ db, userId, rawText });
+  }
   const explicitId = mentionedOrderId(rawText);
   const active = await pendingPickReview(db, userId);
+  if (requiredReviewOrderId !== null && (Number(active?.order_id) !== requiredReviewOrderId
+    || (explicitId && explicitId !== requiredReviewOrderId))) {
+    throw pickError('El alistamiento cambió. Revisa de nuevo los materiales de la OP. No cambié las reservas.');
+  }
   const confirmedChange = !intent && explicitPickChangeConfirmation(rawText);
   const materialReply = intent?.kind === 'material-reply';
-  const reviewRequested = intent?.kind === 'review' || (!structuredFollowup && isPlainPickReview(rawText));
+  const reviewRequested = intent?.kind === 'review'
+    || (requiredReviewOrderId === null && !structuredFollowup && isPlainPickReview(rawText));
   if (confirmedChange && !active?.choice) {
     return { message: 'No hay un cambio pendiente de confirmar. No cambié las reservas.' };
   }
@@ -835,12 +842,13 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
     const rows = await loadAllocations(db, order.id, true);
     if (!rows.length) throw pickError('La OP no tiene partidas reservadas; no se inició producción.');
     originalReview = { order, rows };
-    if (confirmedChange || materialReply || discardProposal || identifyAllocation) {
+    if (requiredReviewOrderId !== null || confirmedChange || materialReply || discardProposal || identifyAllocation) {
       const current = await pendingPickReview(db, userId, { lock: true });
       // Do not act on a proposal replaced while waiting for the lock.
       const expected = materialReply && intent.review ? intent.review : active;
       if (!current || Number(current.order_id) !== Number(expected.order_id)
         || current.huella !== expected.huella || JSON.stringify(current.choice) !== JSON.stringify(expected.choice)) {
+        if (requiredReviewOrderId !== null) throw pickError('El alistamiento cambió. No cambié las reservas.');
         await db.commit();
         return { message: materialReply || identifyAllocation
           ? 'La selección cambió. Vuelve a indicar qué materiales buscas. No cambié las reservas.'
@@ -880,11 +888,11 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
     let resolvedKind = intent?.kind;
     const allocationReply = identifyAllocation
       ? (intent.quantity === undefined ? null : { quantity: intent.quantity })
-      : activeChoice?.kind === 'allocation' ? pickAllocationReply(rawText) : null;
+      : requiredReviewOrderId === null && activeChoice?.kind === 'allocation' ? pickAllocationReply(rawText) : null;
     const singleProposal = activeChoice?.kind === 'lot' && activeChoice.confirmOnly === true
       && activeChoice.options?.length === 1;
     const selectedOption = confirmedChange && singleProposal ? 1 : pickOptionNumber(rawText);
-    if (!identifyAllocation && cancelsPickEdit(rawText)) {
+    if (requiredReviewOrderId === null && !identifyAllocation && cancelsPickEdit(rawText)) {
       note = 'No cambié nada. Conservé las reservas del resumen. Si quieres corregir algo después, dime qué material.';
     } else if (reviewRequested) {
       pendingChoice = activeChoice;
