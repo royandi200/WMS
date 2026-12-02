@@ -145,3 +145,23 @@ test('logs 23834 and 23842: let the WMS resolve context for a lot query with no 
   assert.match(prompt, /## Acciones vigentes[\s\S]*### CONSULTAR_LOTES_INSUMO \| media[\s\S]*no son motivo de `MODO_CHARLA`/u);
   assert.match(priority, /tapas blancas[^\n]*usa la consulta neutral si no menciona la fase/u);
 });
+
+test('dispatch prompt keeps an ordinary declaration separate from review, discard and final confirmation', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const lines = prompt.split(/\r?\n/u);
+  const review = lines.find(line => line.startsWith('`{"kw":"g0m@s"')
+    && line.includes('"tipo":"REVISAR_BORRADOR"'));
+  const envelope = JSON.parse(review.slice(1, -1));
+  assert.equal(envelope['@ction'], 'CONFIRMAR_DESPACHO_SIIGO');
+  assert.deepEqual(Object.keys(envelope.params), ['intencion_embalaje']);
+  assert.deepEqual(Object.keys(envelope.params.intencion_embalaje), ['tipo', 'evidencia']);
+  assert.match(envelope.body, /ID 3Q-19/u);
+  assert.ok(envelope.body.includes(envelope.params.intencion_embalaje.evidencia));
+  assert.equal(envelope.body, envelope.text);
+  assert.equal(envelope.body, envelope.query);
+  const declaration = lines.find(line => line.startsWith('**Cuando el operario declara qué embalaje usó'));
+  assert.match(declaration, /`params: \{\}` y el texto actual literal/u);
+  assert.match(declaration, /Solo `REVISAR_BORRADOR` si el turno pide abrir o ver la revisión e incluye un ID explícito/u);
+  assert.match(prompt, /`DESCARTAR_BORRADOR`:[^\n]+copia el mensaje actual literal y completo/iu);
+  assert.match(prompt, /la confirmación final requiere un mensaje separado con el consentimiento literal/u);
+});
