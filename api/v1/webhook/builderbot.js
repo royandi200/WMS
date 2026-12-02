@@ -735,13 +735,21 @@ function lotLookupError(code, message) {
   return Object.assign(draftInputError(message), { code });
 }
 
-function lotLookupInput(rawBody, info, action) {
+function lotLookupInput(rawBody, info, action, { legacyCloseLabel = false } = {}) {
   const invalid = 'Envía solo la consulta de lotes, con el nombre del insumo tal como lo dijiste.';
   const actions = [info['@ction'], info.action, rawBody['@ction'], rawBody.action];
-  if (action !== LOT_LOOKUP_ACTION || actions.some(value => value != null && value !== LOT_LOOKUP_ACTION)) {
+  const expectedAction = legacyCloseLabel ? CLOSE_WORKFLOW_ACTION : LOT_LOOKUP_ACTION;
+  if (action !== expectedAction || actions.some(value => value != null && value !== expectedAction)) {
     throw draftInputError(invalid);
   }
   const readParams = params => {
+    if (legacyCloseLabel) {
+      checkDraftFields(params, ['avance_materiales'], invalid);
+      const lookup = params.avance_materiales;
+      checkDraftFields(lookup, ['intencion', 'producto', 'evidencia'], invalid);
+      if (lookup.intencion !== 'BUSCAR_LOTES') throw draftInputError(invalid);
+      return lookup;
+    }
     checkDraftFields(params, ['consulta_lotes_insumo'], invalid);
     const lookup = params.consulta_lotes_insumo;
     checkDraftFields(lookup, ['producto', 'evidencia'], invalid);
@@ -1846,10 +1854,17 @@ module.exports = async (req, res) => {
       return await finalizeHandledResponse(body);
     }
 
-    if (hasContextualLotLookup) {
+    const closeLabelLookup = action === CLOSE_WORKFLOW_ACTION && Object.keys(params).length === 1
+      && params.avance_materiales?.intencion === 'BUSCAR_LOTES'
+      && Object.hasOwn(params.avance_materiales, 'producto')
+      && Object.hasOwn(params.avance_materiales, 'evidencia')
+      && Object.keys(params.avance_materiales).length === 3
+      && hasCapability(userRoles, CAPABILITIES.PRODUCTION_PICK)
+      && !hasCapability(userRoles, CAPABILITIES.PRODUCTION_CLOSE);
+    if (hasContextualLotLookup || closeLabelLookup) {
       let resolved;
       try {
-        const lookup = lotLookupInput(rawBody, info, action);
+        const lookup = lotLookupInput(rawBody, info, action, { legacyCloseLabel: closeLabelLookup });
         resolved = await resolveLotLookup({ db, from, userId: user.id, userRoles, lookup });
       } catch (error) {
         if (![404, 409].includes(error.status)) throw error;
@@ -1860,7 +1875,8 @@ module.exports = async (req, res) => {
       }
       action = resolved.resolvedAction;
       const body = { ok: true, message: resolved.message, mensaje: resolved.message,
-        context: { ...resolved.context, lot_lookup: { source: 'BBC_STRUCTURED', action }, inventory_changed: false } };
+        context: { ...resolved.context, lot_lookup: { source: 'BBC_STRUCTURED', action,
+          ...(closeLabelLookup ? { incoming_action: CLOSE_WORKFLOW_ACTION } : {}) }, inventory_changed: false } };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);
     }

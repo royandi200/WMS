@@ -118,6 +118,10 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
   llegó estructurada (`23846`). El ajuste separa la intención de consultar lotes de la fase:
   `CONSULTAR_LOTES_INSUMO` entrega alias y evidencia; el WMS comprueba rol, flujo reciente y
   sesión vigente antes de mostrar opciones. No cambia reservas ni autoriza confirmaciones.
+- En `b355a9e` (954 pruebas locales, Vercel correcto) el LLM todavía eligió cierre para la
+  consulta de gomas (`23848`). La compatibilidad reconoce solo el JSON de `BUSCAR_LOTES`
+  sin campos de escritura para un alistador sin permiso de cierre y con revisión vigente;
+  no depende de frases. La acción neutral se agregó al catálogo del prompt. Suite: 955 pruebas.
 
 ### 2026-12-01
 - WhatsApp pide las cajas y tapas realmente usadas, incluido cero, antes de la confirmación final.

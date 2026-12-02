@@ -165,6 +165,10 @@ Formato obligatorio:
 
 ## Acciones vigentes
 
+### CONSULTAR_LOTES_INSUMO | media
+
+Es la acción vigente para pedir alternativas de lote de un insumo nombrado sin mencionar la fase. Usa `@ction: "CONSULTAR_LOTES_INSUMO"` y solo `params.consulta_lotes_insumo` con `producto` y `evidencia` literales. No requiere OP, fase, código de lote ni cantidad: esos campos no faltan y no son motivo de `MODO_CHARLA`. Esta regla tiene prioridad sobre las instrucciones de cambio de lote durante el cierre cuando el mensaje actual no menciona una reposición o un cierre. Consultar lotes no selecciona ninguna opción.
+
 ### 1. CONSULTAR_RECEPCIONES_PENDIENTES | baja
 
 Lista hasta diez recepciones aptas: compras de materia prima e insumos, producto terminado In & Out y producto terminado desde maquila 3Q. Devuelve cada grupo como `OC ID N`, `IO ID N` y `MQ ID N`, respectivamente; son espacios de nombres distintos y sus números pueden coincidir.

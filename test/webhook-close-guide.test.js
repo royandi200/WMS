@@ -2113,6 +2113,7 @@ test('una referencia OPIV aislada no abre cierre desde el rol de alistamiento', 
 
 test('CONSULTAR_LOTES_INSUMO respeta el último flujo y solo propone alternativas', async t => {
   const action = 'CONSULTAR_LOTES_INSUMO';
+  const reception = 'AVANZAR_RECEPCION_GUIADA_OC';
   const picking = { workflow: 'CONFIRMAR_MATERIALES_PRODUCCION', producto: 'gomas',
     text: 'Quiero cambiar el lote de las gomas.' };
   const closing = { workflow: 'CERRAR_ORDEN_PRODUCCION', producto: 'tapas',
@@ -2185,6 +2186,31 @@ test('CONSULTAR_LOTES_INSUMO respeta el último flujo y solo propone alternativa
       assertOnlyBusinessWrites(/^(?:INSERT INTO|UPDATE) produccion_alistamiento_revisiones\b/iu);
     });
 
+    await t.test('log 23848: solo reconduce el JSON de consulta para el alistador con revisión vigente', async () => {
+      const previousFormat = { avance_materiales: { intencion: 'BUSCAR_LOTES', producto: picking.producto,
+        evidencia: picking.text } };
+      const ask = (params = previousFormat) => invoke(closing.workflow, picking.text, params, picking.text, true);
+      reset(picking.workflow, 'alistador');
+      const { body } = await ask();
+      assert.equal(body.ok, true, body.mensaje);
+      assert.deepEqual(body.context.lot_lookup, { source: 'BBC_STRUCTURED', action: picking.workflow,
+        incoming_action: closing.workflow });
+      assert.match(body.mensaje, /R7-260927-TRP/u);
+      assert.equal(body.context.inventory_changed, false);
+      assert.deepEqual(pickAllocations, allocations);
+      assert.equal(closeDraft, initialDraft);
+      assertOnlyBusinessWrites(/^(?:INSERT INTO|UPDATE) produccion_alistamiento_revisiones\b/iu);
+
+      reset(reception, 'alistador');
+      assert.equal((await ask()).body.error, 'LOT_LOOKUP_CONTEXT_REQUIRED');
+      assertOnlyBusinessWrites();
+
+      reset(picking.workflow, 'alistador');
+      const mixed = { avance_materiales: { ...previousFormat.avance_materiales, ubicacion: 'A10' } };
+      assert.equal((await ask(mixed)).body.ok, false);
+      assertOnlyBusinessWrites();
+    });
+
     await t.test('cierre: BUSCAR_LOTES opera sobre la partida del borrador existente sin cerrarlo', async () => {
       reset(closing.workflow);
       const { body } = await send(closing);
@@ -2219,7 +2245,6 @@ test('CONSULTAR_LOTES_INSUMO respeta el último flujo y solo propone alternativa
       assert.doesNotMatch(body.mensaje ?? '', /R7-260927-TRP|TAPA-ALTERNATIVA/u);
     });
 
-    const reception = 'AVANZAR_RECEPCION_GUIADA_OC';
     await noBusinessWrite('alistamiento con revisión ausente', picking, { setup: () => { pickReview = null; } });
     await noBusinessWrite('alistamiento con revisión ajena', picking, { setup: () => { pickReview.userId++; } });
     await noBusinessWrite('cierre con borrador ausente', closing, { setup: () => { closeDraft = null; } });

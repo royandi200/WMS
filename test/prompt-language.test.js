@@ -119,5 +119,6 @@ test('logs 23834 and 23842: let the WMS resolve context for a lot query with no 
   assert.equal(envelope.body, envelope.text);
   assert.equal(envelope.body, envelope.query);
   assert.deepEqual(envelope.params, { consulta_lotes_insumo: { producto: 'gomas', evidencia: envelope.body } });
+  assert.match(prompt, /## Acciones vigentes[\s\S]*### CONSULTAR_LOTES_INSUMO \| media[\s\S]*no son motivo de `MODO_CHARLA`/u);
   assert.match(priority, /tapas blancas[^\n]*usa la consulta neutral si no menciona la fase/u);
 });
