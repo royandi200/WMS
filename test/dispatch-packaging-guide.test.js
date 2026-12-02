@@ -5,7 +5,7 @@ const { advanceDispatchPackaging, pendingDispatchPackagingDraft,
 const { checkedPackaging } = require('../api/_lib/dispatch-packaging');
 const { normalizeProductReference } = require('../api/_lib/product-references');
 
-function fixture({ draft = null, expired = false, state = 'picking', shipmentState = 'BORRADOR', picking = [
+function fixture({ draft = null, expired = false, concurrentDraft, state = 'picking', shipmentState = 'BORRADOR', picking = [
   { sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '1.0000', unidad: 'und', lote: 'PT-A', ubicacion: 'B13' },
   { sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '2.0000', unidad: 'und', lote: 'PT-B', ubicacion: 'B14' },
 ] } = {}) {
@@ -27,11 +27,19 @@ function fixture({ draft = null, expired = false, state = 'picking', shipmentSta
         return [saved && !expired ? [{ payload_json: JSON.stringify(saved) }] : []];
       }
       if (sql.includes('INSERT INTO despacho_embalaje_borradores')) {
+        if (concurrentDraft) {
+          assert.match(sql, /payload_json = IF\(expira_en <= NOW\(\)/u);
+          saved = concurrentDraft;
+          concurrentDraft = null;
+          return [{ affectedRows: 0 }];
+        }
         writes += 1;
         saved = JSON.parse(params[3]);
+        expired = false;
         return [{ affectedRows: 1 }];
       }
       if (sql.includes('DELETE FROM despacho_embalaje_borradores')) {
+        assert.deepEqual(params.slice(1), [saved?.type, saved?.referenceId]);
         writes += 1;
         saved = null;
         return [{ affectedRows: 1 }];
@@ -82,6 +90,110 @@ test('interpreta cantidades de cajas y tapas por separado, incluso cero', () => 
   assert.deepEqual(parseDeclarations('2 cajas master vinagre y 1 tapa de caja master'),
     { boxes: [{ quantity: 2, term: 'master vinagre' }], lids: 1,
       noBoxes: false, pendingBox: null });
+});
+
+function sendPackagingIntent(db, tipo, rawText, evidencia = rawText, extra = {}) {
+  return advanceDispatchPackaging({ db, userId: 4, rawText,
+    params: { intencion_embalaje: { tipo, evidencia, ...extra } } });
+}
+
+test('typed review opens customer or 3Q picking directly without offering final consent on an empty draft', async () => {
+  const scenarios = [
+    ['Quiero revisar el embalaje del despacho ID 60.', 'SIIGO', 60, /lote PT-A \| ubicación B13/u],
+    ['Muéstrame cómo va la salida 3Q-17', 'MAQUILA_3Q', 17, /lote MP-A \| ubicación C2/u],
+  ];
+  for (const [phrase, type, ref, picking] of scenarios) {
+    const db = fixture();
+    const result = await sendPackagingIntent(db, 'REVISAR_BORRADOR', phrase);
+    assert.deepEqual([db.saved.type, db.saved.referenceId], [type, ref]);
+    assert.match(result.message, picking);
+    assert.match(result.message, /Cuántas cajas/u);
+    assert.doesNotMatch(result.message, /confirmo despacho/iu);
+    assert.equal(result.packaging, undefined);
+    assert.equal(db.writes, 1);
+    await sendPackagingIntent(db, 'REVISAR_BORRADOR', phrase);
+    assert.equal(db.writes, 1);
+  }
+});
+
+test('typed review rejects ambiguous or absent references and does not replace a different active draft', async () => {
+  const existing = { type: 'MAQUILA_3Q', referenceId: 60, boxes: [{ quantity: 1 }] };
+  const db = fixture({ draft: existing });
+  await assert.rejects(sendPackagingIntent(db, 'REVISAR_BORRADOR', 'Revisa el despacho ID 60'), /3Q-60/u);
+  assert.deepEqual(db.saved, existing);
+  assert.equal(db.writes, 0);
+
+  for (const [phrase, evidence, extra] of [
+    ['Revisa despacho ID 60 e ID 61'], ['Revisa el embalaje'], ['Revisa despacho ID 60-A'],
+    ['Revisa despacho ID 60.4'], ['Revisa despacho ID 60', 'Revisa despacho ID 61'],
+    ['Revisa despacho ID 60', 'Revisa despacho', {}],
+    ['Revisa despacho ID 60', 'Revisa despacho ID 60', { confirmacion: true }],
+  ]) {
+    const empty = fixture();
+    await assert.rejects(sendPackagingIntent(empty, 'REVISAR_BORRADOR', phrase, evidence, extra));
+    assert.equal(empty.writes, 0);
+  }
+  const expired = fixture({ draft: existing, expired: true });
+  await sendPackagingIntent(expired, 'REVISAR_BORRADOR', 'Revisa despacho ID 60');
+  assert.equal(expired.saved.type, 'SIIGO');
+  assert.deepEqual(expired.saved.boxes, []);
+
+  const concurrent = fixture({ concurrentDraft: existing });
+  await assert.rejects(sendPackagingIntent(concurrent, 'REVISAR_BORRADOR', 'Revisa despacho ID 60'), /3Q-60/u);
+  assert.deepEqual(concurrent.saved, existing);
+});
+
+test('typed discard clears only the addressed packaging draft, not a disputed or instructional request', async () => {
+  const db = fixture();
+  await sendPackagingIntent(db, 'REVISAR_BORRADOR', 'Quiero revisar el despacho ID 60');
+  for (const [phrase, evidence] of [
+    ['Revisa el borrador de embalaje'], ['¿Cómo descarto el borrador?'],
+    ['No borres el borrador'], ['Descarta el borrador y confirma'],
+    ['Descarta el borrador del ID 3Q-60'], ['Por favor descarta el borrador', 'descarta el borrador'],
+  ]) {
+    await assert.rejects(sendPackagingIntent(db, 'DESCARTAR_BORRADOR', phrase, evidence));
+    assert.equal(db.saved.referenceId, 60);
+  }
+  const discarded = await sendPackagingIntent(db, 'DESCARTAR_BORRADOR', '¿Puedes descartar este borrador de embalaje?');
+  assert.match(discarded.message, /sigue pendiente/u);
+  assert.equal(discarded.packaging, undefined);
+  assert.equal(db.saved, null);
+  const retry = await sendPackagingIntent(db, 'DESCARTAR_BORRADOR', 'Descarta el borrador de embalaje');
+  assert.match(retry.message, /No hay un borrador/u);
+  assert.equal(db.writes, 2);
+});
+
+test('an unresolved box correction invalidates the prior review until explicitly resolved', async () => {
+  const db = fixture();
+  const send = rawText => advanceDispatchPackaging({ db, userId: 4, rawText });
+  await send('Confirma el despacho ID 60');
+  await send('1 caja Vinagre y 1 tapa de caja máster');
+  assert.equal(db.saved.reviewShown, true);
+  await send('2 cajas de tipo desconocido');
+  assert.equal(db.saved.reviewShown, false);
+  assert.deepEqual(db.saved.lines, []);
+  const early = await send('confirmo despacho ID 60');
+  assert.equal(early.packaging, undefined);
+  assert.match(early.message, /opción N/u);
+  assert.doesNotMatch(early.message, /confirmo despacho/iu);
+  await send('2 cajas Vinagre');
+  assert.equal(db.saved.pendingBoxQty, null);
+  assert.equal((await send('confirmo despacho ID 60')).packaging.lines[0].quantity, 2);
+});
+
+test('zero declaration recognizes own warehouse qualification but refuses a doubt about it', async () => {
+  const db = fixture();
+  await advanceDispatchPackaging({ db, userId: 4, rawText: 'Confirma el despacho ID 60' });
+  await advanceDispatchPackaging({ db, userId: 4, rawText: '1 caja Vinagre y 1 tapa' });
+  const fragment = 'No usé cajas ni tapas de caja máster de la bodega';
+  await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `Creo que ${fragment}.`, fragment));
+  await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `${fragment}, todavía está por verificar.`, fragment));
+  assert.equal(db.saved.lidsQuantity, 1);
+  const result = await sendPackagingIntent(db, 'SIN_EMBALAJE',
+    `Me corrijo: este pedido salió con el embalaje que ya traía. ${fragment}.`, fragment);
+  assert.match(result.message, /0 cajas[\s\S]*Tapas de caja máster\*: 0 und/u);
+  assert.deepEqual(db.saved.lines, []);
+  assert.equal(result.packaging, undefined);
 });
 
 test('una base sin migrar no interrumpe otros mensajes ni autoriza el despacho', async () => {

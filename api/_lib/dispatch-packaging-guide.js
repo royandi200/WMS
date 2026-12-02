@@ -20,6 +20,18 @@ function number(value) {
 
 function guideError(message) { return Object.assign(new Error(message), { status: 409 }); }
 
+function draftLabel(ref) {
+  return ref.type === 'MAQUILA_3Q' ? `3Q-${ref.referenceId}` : String(ref.referenceId);
+}
+
+function sameReference(a, b) {
+  return a?.type === b?.type && a?.referenceId === b?.referenceId;
+}
+
+function otherDraftError(draft) {
+  return guideError(`Ese ID no coincide con el despacho ID ${draftLabel(draft)}, cuyo embalaje está en curso. Descarta ese borrador si deseas iniciar otro. No se modificó inventario.`);
+}
+
 async function pendingDispatchPackagingDraft(db, userId) {
   let rows;
   try {
@@ -38,19 +50,32 @@ async function pendingDispatchPackagingDraft(db, userId) {
   return typeof value === 'string' ? JSON.parse(value) : value;
 }
 
-async function saveDraft(db, userId, draft) {
+async function saveDraft(db, userId, draft, { openOnly = false } = {}) {
+  // A competing request must not replace a live draft for another dispatch.
+  const canWrite = openOnly ? 'expira_en <= NOW()'
+    : '(expira_en <= NOW() OR (tipo = VALUES(tipo) AND referencia_id = VALUES(referencia_id)))';
   await db.execute(
     `INSERT INTO despacho_embalaje_borradores
        (usuario_id, tipo, referencia_id, payload_json, expira_en)
      VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 4 HOUR))
-     ON DUPLICATE KEY UPDATE tipo = VALUES(tipo), referencia_id = VALUES(referencia_id),
-       payload_json = VALUES(payload_json), expira_en = VALUES(expira_en)`,
+     ON DUPLICATE KEY UPDATE payload_json = IF(${canWrite}, VALUES(payload_json), payload_json),
+       tipo = IF(${canWrite}, VALUES(tipo), tipo),
+       referencia_id = IF(${canWrite}, VALUES(referencia_id), referencia_id),
+       expira_en = IF(${canWrite}, VALUES(expira_en), expira_en)`,
     [userId, draft.type, draft.referenceId, JSON.stringify(draft)]
   );
+  const saved = await pendingDispatchPackagingDraft(db, userId);
+  if (!saved) throw guideError('No pude guardar el borrador de embalaje. Vuelve a revisar el despacho.');
+  if (!sameReference(saved, draft)) throw otherDraftError(saved);
+  return saved;
 }
 
-async function clearDispatchPackagingDraft(db, userId) {
-  await db.execute('DELETE FROM despacho_embalaje_borradores WHERE usuario_id = ?', [userId]);
+async function clearDispatchPackagingDraft(db, userId, reference) {
+  const [result] = await db.execute(
+    'DELETE FROM despacho_embalaje_borradores WHERE usuario_id = ? AND tipo = ? AND referencia_id = ?',
+    [userId, reference.type, reference.referenceId]
+  );
+  return result.affectedRows === 1;
 }
 
 async function catalog(db, kind) {
@@ -76,6 +101,65 @@ function dispatchReference(text, params = {}) {
   if (!Number.isSafeInteger(id) || id <= 0) return null;
   const type = match?.[1] || /^3Q-/iu.test(raw) ? 'MAQUILA_3Q' : 'SIIGO';
   return { type, referenceId: id };
+}
+
+function distinctTextReferences(text) {
+  const references = new Map();
+  const pattern = new RegExp(`${TEXT_DISPATCH_ID}(?![\\p{L}\\p{N}_-]|[.,]\\d)`, 'giu');
+  for (const [, prefix, digits] of text.matchAll(pattern)) {
+    const referenceId = Number(digits);
+    if (!Number.isSafeInteger(referenceId) || referenceId <= 0 || referenceId > 0xffffffff) {
+      throw guideError('Indica un ID de despacho válido.');
+    }
+    const reference = { type: prefix ? 'MAQUILA_3Q' : 'SIIGO', referenceId };
+    references.set(draftLabel(reference), reference);
+  }
+  return [...references.values()];
+}
+
+function newDraft(reference, expectedQuantity = null) {
+  return { ...reference, boxes: [], boxesDeclared: false, lidsDeclared: false,
+    lidsQuantity: null, pendingBoxQty: null, lines: [], reviewShown: false,
+    reviewIncludesPicking: false, expectedQuantity };
+}
+
+function alreadyConfirmed(reference) {
+  return { message: `El despacho ID ${draftLabel(reference)} ya estaba confirmado. No se modificó inventario.` };
+}
+
+async function discardDraft(db, userId, draft) {
+  if (!draft || !await clearDispatchPackagingDraft(db, userId, draft)) {
+    return { message: 'No hay un borrador de embalaje vigente para descartar. No se modificó inventario.' };
+  }
+  return { message: 'Descarté el borrador del embalaje. El despacho sigue pendiente y no se modificó inventario.' };
+}
+
+async function handleDraftIntent(db, userId, draft, rawText, intent) {
+  checkDraftFields(intent, ['tipo', 'evidencia'], 'Envía solo la intención y su evidencia literal.');
+  assertDraftEvidence(rawText, intent.evidencia);
+  const text = rawText.trim().normalize('NFC');
+  const evidence = intent.evidencia.trim().normalize('NFC');
+  const references = distinctTextReferences(text);
+  if (references.length > 1) throw guideError('Indica un solo ID de despacho para revisar o descartar el borrador.');
+  const [reference] = references;
+  if (draft && reference && !sameReference(draft, reference)) throw otherDraftError(draft);
+  if (intent.tipo === 'DESCARTAR_BORRADOR') {
+    const statement = normalize(text);
+    if (text !== evidence || !/\b(?:descart\w*|cancel\w*|anul\w*|borr(?!ador)\w*|elimin\w*|desech\w*)\b/u.test(statement)
+      || !/\bborrador\b/u.test(statement)
+      || /\b(?:no|nunca|si|quizas|tal vez|como|cuando|que (?:hago|debo)|confirm\w*|despachar|enviar)\b/u.test(statement)) {
+      throw guideError('Aclara si quieres descartar solo el borrador del embalaje. No se modificó inventario.');
+    }
+    return discardDraft(db, userId, draft);
+  }
+  if (!reference || !distinctTextReferences(evidence).some(item => sameReference(item, reference))) {
+    throw guideError('Indica el ID del despacho que quieres revisar; para maquila usa el ID 3Q del envío.');
+  }
+  if (await assertPendingDispatch(db, reference) === 'CONFIRMADO') return alreadyConfirmed(reference);
+  // Verify picking before opening an empty draft, then load any draft opened by a competing request.
+  const picking = await dispatchPicking(db, reference);
+  if (!draft) draft = await saveDraft(db, userId, newDraft(reference), { openOnly: true });
+  return reviewPackagingDraft(db, userId, draft, { picking });
 }
 
 async function assertPendingDispatch(db, reference) {
@@ -146,13 +230,15 @@ function declaresNoPackaging(text) {
     .replace(/[.!]+$/u, '');
   const nonUse = '(?:no (?:use|usamos|utilice|utilizamos|consumi|consumimos|lleva|llevo|se (?:uso|usaron|utilizo|utilizaron))|sin)';
   const lids = 'tapas?(?: (?:de caja )?master)?';
-  return new RegExp(`^(?:${nonUse} (?:(?:ni|ninguna) )?cajas? ni (?:ninguna )?${lids}|${nonUse} (?:ningun )?embalaje(?: propio)?|(?:cero|0) cajas? (?:y|ni) (?:cero|0) ${lids}|sin cajas? y sin ${lids})$`, 'u').test(statement);
+  const ownSource = '(?: de (?:la|nuestra) bodega)?';
+  return new RegExp(`^(?:${nonUse} (?:(?:ni|ninguna) )?cajas?${ownSource} ni (?:ninguna )?${lids}|${nonUse} (?:ningun )?embalaje(?: propio)?|(?:cero|0) cajas? (?:y|ni) (?:cero|0) ${lids}|sin cajas? y sin ${lids})${ownSource}$`, 'u').test(statement);
 }
 
 function contradictsNoPackaging(before, after) {
   before = normalize(before);
   after = normalize(after);
   if (/[¿?]/u.test(`${before} ${after}`)
+    || /\b(?:quizas|tal vez|puede que|creo que|no (?:recuerdo|estoy segur[oa]|se si)|por verificar)\b/u.test(`${before} ${after}`)
     || /\b(?:si|no (?:es cierto|dije|digas) que|es falso que)[\s:"']*$/u.test(before)
     || /^de\s+(?!(?:caja\s+)?master\b)/u.test(after)) return true;
   const quantities = new RegExp(`\\b${NUMBER}\\s*(?:(?:und|unidades?)\\s+)?(?:de\\s+)?(?:cajas?|tapas?)\\b`, 'gu');
@@ -265,8 +351,16 @@ async function dispatchPicking(db, draft) {
   return rows;
 }
 
-async function preview(db, draft) {
-  const picking = await dispatchPicking(db, draft);
+function formatPicking(draft, picking) {
+  const heading = draft.type === 'MAQUILA_3Q' ? '*Materiales alistados para 3Q*' : '*Productos alistados*';
+  return [heading, ...picking.flatMap((item, index) => [
+    `${index + 1}. *${item.producto}* (${item.sku})`,
+    `   ${Number(item.cantidad)} ${item.unidad || 'und'} | lote ${item.lote || 'sin asignar'} | ubicación ${item.ubicacion || 'sin asignar'}`,
+  ])];
+}
+
+async function preview(db, draft, picking = null) {
+  picking ||= await dispatchPicking(db, draft);
   const lids = await catalog(db, 'TAPA_CAJA_MASTER');
   if (draft.lidsQuantity > 0 && lids.length !== 1) {
     throw guideError('La tapa de caja máster 00283-TPDCJM aún no está activa en el catálogo. No se confirmó el despacho.');
@@ -283,11 +377,7 @@ async function preview(db, draft) {
     .reduce((sum, box) => sum + box.quantity, 0);
   return [
     `📦 *Revisa el despacho ID ${ref}*`,
-    '', draft.type === 'MAQUILA_3Q' ? '*Materiales alistados para 3Q*' : '*Productos alistados*',
-    ...picking.flatMap((item, index) => [
-      `${index + 1}. *${item.producto}* (${item.sku})`,
-      `   ${Number(item.cantidad)} ${item.unidad || 'und'} | lote ${item.lote || 'sin asignar'} | ubicación ${item.ubicacion || 'sin asignar'}`,
-    ]),
+    '', ...formatPicking(draft, picking),
     '', '*Cajas declaradas*',
     ...(draft.boxes.length ? draft.boxes.map(box => `• ${box.name} (${box.sku}): ${box.quantity} und`) : ['• 0 cajas']),
     `*Tapas de caja máster*: ${draft.lidsQuantity} und`,
@@ -307,6 +397,9 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   let draft = await pendingDispatchPackagingDraft(db, userId);
   if (Object.hasOwn(params, 'intencion_embalaje')) {
     checkDraftFields(params, ['intencion_embalaje'], 'Envía solo la intención de embalaje, sin ID ni confirmación interpretados.');
+    if (['REVISAR_BORRADOR', 'DESCARTAR_BORRADOR'].includes(params.intencion_embalaje?.tipo)) {
+      return handleDraftIntent(db, userId, draft, rawText, params.intencion_embalaje);
+    }
     await applyPackagingIntent(db, draft, rawText, params.intencion_embalaje);
     return reviewPackagingDraft(db, userId, draft);
   }
@@ -327,25 +420,21 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
     }
   }
   if (draft && reference && (draft.type !== reference.type || draft.referenceId !== reference.referenceId)) {
-    throw guideError('Ese ID no coincide con el despacho cuyo embalaje está en curso. Descarta el borrador de embalaje si deseas iniciar otro; no se modificó inventario.');
+    throw otherDraftError(draft);
   }
   if (reference && !draft) {
     const state = await assertPendingDispatch(db, reference);
-    if (state === 'CONFIRMADO') {
-      return { message: `El despacho ID ${reference.type === 'MAQUILA_3Q' ? `3Q-${reference.referenceId}` : reference.referenceId} ya estaba confirmado. No se modificó inventario.` };
-    }
-    draft = { ...reference, boxes: [], boxesDeclared: false, lidsDeclared: false,
-      lidsQuantity: null, pendingBoxQty: null, lines: [], reviewShown: false,
-      expectedQuantity: params.expectedQuantity ?? null };
+    if (state === 'CONFIRMADO') return alreadyConfirmed(reference);
+    draft = newDraft(reference, params.expectedQuantity ?? null);
   }
   if (!draft) throw guideError('Indica el ID del despacho pendiente. No se modificó inventario.');
   if (/^(?:cancela|descarta|anula)\s+(?:este\s+)?(?:borrador|embalaje)/iu.test(text)) {
-    await clearDispatchPackagingDraft(db, userId);
-    return { message: 'Descarté el borrador del embalaje. El despacho sigue pendiente y no se modificó inventario.' };
+    return discardDraft(db, userId, draft);
   }
   const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   const confirmation = new RegExp(`^confirmo\\s+(?:el\\s+)?despacho\\s+(?:ID\\s+)?${ref}$`, 'iu').test(text);
-  if (confirmation && draft.reviewShown && draft.reviewIncludesPicking && draft.boxesDeclared && draft.lidsDeclared) {
+  if (confirmation && draft.pendingBoxQty == null && draft.reviewShown && draft.reviewIncludesPicking
+    && draft.boxesDeclared && draft.lidsDeclared) {
     return { type: draft.type, referenceId: draft.referenceId,
       expectedQuantity: draft.expectedQuantity,
       packaging: { boxesDeclared: true, lidsDeclared: true, lines: draft.lines } };
@@ -372,6 +461,7 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
         : await resolveBox(db, boxes, declared.term);
       if (!box) {
         draft.pendingBoxQty = declared.quantity;
+        Object.assign(draft, { reviewShown: false, reviewIncludesPicking: false, lines: [] });
         await saveDraft(db, userId, draft);
         return { message: boxOptions(boxes), draft };
       }
@@ -381,6 +471,7 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
       if (index >= 0) draft.boxes[index] = item;
       else draft.boxes.push(item);
       draft.boxesDeclared = true;
+      draft.pendingBoxQty = null;
       draft.reviewShown = false;
     }
     if (parsed.noBoxes || parsed.lids != null) draft.reviewShown = false;
@@ -388,25 +479,31 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   return reviewPackagingDraft(db, userId, draft);
 }
 
-async function reviewPackagingDraft(db, userId, draft) {
-  const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
+async function reviewPackagingDraft(db, userId, draft, { picking } = {}) {
+  const ref = draftLabel(draft);
+  const withPicking = message => picking ? [
+    `📦 *Revisa el despacho ID ${ref}*`, '', ...formatPicking(draft, picking), '', message,
+  ].join('\n') : message;
+  if (draft.pendingBoxQty != null) {
+    return { message: withPicking(`${boxOptions(await catalog(db, 'CAJA'))}\nNo se modificó inventario.`), draft };
+  }
   if (!draft.boxesDeclared) {
-    await saveDraft(db, userId, draft);
-    return { message: `📦 ¿Cuántas cajas usaste para el despacho ID ${ref} y de qué tipo? Puedes indicar el nombre o SKU de cada caja y cuántas tapas de caja máster usaste. Si no usaste embalaje propio, di «0 cajas y 0 tapas».\nNo se modificó inventario.`, draft };
+    if (!picking) await saveDraft(db, userId, draft);
+    return { message: withPicking(`📦 ¿Cuántas cajas usaste para el despacho ID ${ref} y de qué tipo? Puedes indicar el nombre o SKU de cada caja y cuántas tapas de caja máster usaste. Si no usaste embalaje propio, di «0 cajas y 0 tapas».\nNo se modificó inventario.`), draft };
   }
   if (!draft.lidsDeclared) {
-    await saveDraft(db, userId, draft);
-    return { message: `📦 Cajas registradas para despacho ID ${ref}. ¿Cuántas tapas de caja máster (00283-TPDCJM) usaste? Indica la cantidad real, incluso si es 0. No se modificó inventario.`, draft };
+    if (!picking) await saveDraft(db, userId, draft);
+    return { message: withPicking(`📦 Cajas registradas para despacho ID ${ref}. ¿Cuántas tapas de caja máster (00283-TPDCJM) usaste? Indica la cantidad real, incluso si es 0. No se modificó inventario.`), draft };
   }
+  let message;
   try {
-    const message = await preview(db, draft);
-    await saveDraft(db, userId, draft);
-    return { message, draft };
+    message = await preview(db, draft, picking);
   } catch (error) {
     draft.reviewShown = false;
-    await saveDraft(db, userId, draft);
-    return { message: `${error.message}\nPuedes corregir la cantidad o el SKU; el despacho sigue pendiente.`, draft };
+    message = `${error.message}\nPuedes corregir la cantidad o el SKU; el despacho sigue pendiente.`;
   }
+  await saveDraft(db, userId, draft);
+  return { message, draft };
 }
 
 module.exports = { advanceDispatchPackaging, pendingDispatchPackagingDraft,

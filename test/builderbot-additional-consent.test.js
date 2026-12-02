@@ -104,6 +104,10 @@ function harness({ operationError, role = 'admin', pickingNotices, pickingReview
       clearDispatchPackagingDraft: async () => { packagingDraft = null; },
       advanceDispatchPackaging: async ({ rawText, params }) => {
         guideTexts.push(rawText);
+        if (params.intencion_embalaje?.tipo === 'DESCARTAR_BORRADOR') {
+          packagingDraft = null;
+          return { message: 'Descarté solo el borrador del embalaje.' };
+        }
         if (!packagingDraft) {
           const typed = rawText.match(/ID\s+(3Q-)?(\d+)/iu);
           packagingDraft = { type: typed?.[1] ? 'MAQUILA_3Q' : 'SIIGO',
@@ -312,13 +316,41 @@ test('N1-05 real webhook: partial intent never reaches dispatch; complete confir
   assert.equal(h.calls.length, 0);
   const packaging = await h.send('MODO_CHARLA', '0 cajas y 0 tapas', {});
   assert.match(packaging.mensaje, /Revisa el embalaje/u, JSON.stringify({ packaging, guideTexts: h.guideTexts, errors: h.errors }));
-  const bareId = await h.send('CONFIRMAR_DESPACHO_SIIGO', '*ID 60*', {});
+  const bareId = await h.send('CONFIRMAR_DESPACHO_SIIGO', '*ID 60*', {}, { body: '*ID 60*' });
   assert.match(bareId.mensaje, /No se confirmó el despacho/u);
   assert.equal(h.calls.length, 0);
-  const finalized = await h.send('CONFIRMAR_DESPACHO_SIIGO', '*confirmo despacho ID 60*', {});
+  const finalText = '*confirmo despacho ID 60*';
+  const generated = await h.send('CONFIRMAR_DESPACHO_SIIGO', finalText, {});
+  assert.match(generated.mensaje, /No pude verificar una confirmación/u);
+  const negated = await h.send('CONFIRMAR_DESPACHO_SIIGO', finalText, {}, { body: 'No confirmo el despacho' });
+  assert.equal(negated.ok, false);
+  assert.equal(h.calls.length, 0);
+  const finalized = await h.send('CONFIRMAR_DESPACHO_SIIGO', finalText, {}, { body: finalText });
   assert.equal(finalized.ok, true, finalized.mensaje);
   assert.equal(h.calls.length, 1, JSON.stringify(h.guideTexts));
   assert.equal(h.calls[0].packaging.boxesDeclared, true);
+});
+
+test('typed dispatch review and discard use the current message, bypass final consent, and preserve permissions', async () => {
+  const review = 'Quiero revisar el embalaje del despacho ID 60.';
+  const discard = 'Descarta el borrador de embalaje';
+  const intent = (tipo, evidencia) => ({ intencion_embalaje: { tipo, evidencia } });
+  const h = harness({ role: 'despacho' });
+  const modelOnly = await h.send('CONFIRMAR_DESPACHO_SIIGO', review, intent('REVISAR_BORRADOR', review));
+  assert.match(modelOnly.mensaje, /mensaje original/u);
+  const result = await h.send('CONFIRMAR_DESPACHO_SIIGO', review, intent('REVISAR_BORRADOR', review), { body: review });
+  assert.equal(result.ok, true, result.mensaje);
+  assert.equal(result.context.dispatch_packaging_intent.source, 'BBC_STRUCTURED');
+  assert.equal(result.context.dispatch_packaging_intent.kind, 'REVISAR_BORRADOR');
+  const cleared = await h.send('CONFIRMAR_DESPACHO_SIIGO', discard, intent('DESCARTAR_BORRADOR', discard), { body: discard });
+  assert.equal(cleared.context.dispatch_packaging_intent.kind, 'DESCARTAR_BORRADOR');
+  assert.equal(cleared.context.inventory_changed, false);
+  assert.equal(h.calls.length, 0);
+
+  const unauthorized = harness({ role: 'consulta' });
+  const rejected = await unauthorized.send('CONFIRMAR_DESPACHO_SIIGO', review, intent('REVISAR_BORRADOR', review), { body: review });
+  assert.equal(rejected.error, 'RBAC_DENIED');
+  assert.equal(unauthorized.guideTexts.length, 0);
 });
 
 test('production destination reply carries only the latest asked product and quantity', async () => {
@@ -593,7 +625,8 @@ test('WhatsApp lists and confirms a pending 3Q dispatch through its typed ID', a
   assert.match(prepared.mensaje, /Indica cajas y tapas/u);
   const packaging = await h.send('MODO_CHARLA', '0 cajas y 0 tapas', {});
   assert.match(packaging.mensaje, /Revisa el embalaje/u, JSON.stringify({ packaging, guideTexts: h.guideTexts, errors: h.errors }));
-  const confirmed = await h.send('CONFIRMAR_DESPACHO_SIIGO', 'confirmo despacho ID 3Q-17', {});
+  const phrase = 'confirmo despacho ID 3Q-17';
+  const confirmed = await h.send('CONFIRMAR_DESPACHO_SIIGO', phrase, {}, { body: phrase });
   assert.equal(confirmed.ok, true, confirmed.mensaje);
   assert.match(confirmed.mensaje, /Salida a maquila 3Q confirmada/u);
   assert.match(confirmed.mensaje, /Despacho: \*DSP ID 3Q-17\* \| REM-3Q-20260910-000017/u);

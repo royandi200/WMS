@@ -4107,7 +4107,11 @@ module.exports = async (req, res) => {
           mensaje = guided.message;
           break;
         }
-        dispatchConfirmationInput(dispatchText, {});
+        const independentDispatchText = currentUserText(rawBody, {}, { allowParams: false }).trim();
+        if (!independentDispatchText || independentDispatchText !== dispatchText.trim()) {
+          throw draftInputError('No pude verificar una confirmación enviada en este mensaje. No se modificó inventario.');
+        }
+        dispatchConfirmationInput(independentDispatchText, {});
         if (guided.type === 'MAQUILA_3Q') {
           const outsourcingShipmentId = guided.referenceId;
           const shipment = await confirmOutsourcingShipment({
@@ -4115,7 +4119,7 @@ module.exports = async (req, res) => {
             userId: user.id,
             packaging: guided.packaging,
           });
-          await clearDispatchPackagingDraft(db, user.id).catch(error => {
+          await clearDispatchPackagingDraft(db, user.id, guided).catch(error => {
             console.error(`[webhook] Despacho 3Q confirmado; no se pudo limpiar borrador de embalaje: ${error.message}`);
           });
           mensaje = shipment.already_confirmed
@@ -4154,7 +4158,7 @@ module.exports = async (req, res) => {
           expectedQuantity: guided.expectedQuantity,
           packaging: guided.packaging,
         });
-        await clearDispatchPackagingDraft(db, user.id).catch(error => {
+        await clearDispatchPackagingDraft(db, user.id, guided).catch(error => {
           console.error(`[webhook] Despacho Siigo confirmado; no se pudo limpiar borrador de embalaje: ${error.message}`);
         });
         const lots = (dispatchResult.lotes || []).flatMap((item, index) => [
