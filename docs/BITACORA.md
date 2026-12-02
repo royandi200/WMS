@@ -122,6 +122,10 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
   consulta de gomas (`23848`). La compatibilidad reconoce solo el JSON de `BUSCAR_LOTES`
   sin campos de escritura para un alistador sin permiso de cierre y con revisión vigente;
   no depende de frases. La acción neutral se agregó al catálogo del prompt. Suite: 955 pruebas.
+- El audio de OP 113 (`23854`) nombró las tapas, pero BuilderBot lo clasificó como duda de
+  conformes. La corrección refuerza el objeto del conteo en Entrada y Voz y usa evidencia
+  del mensaje actual y del borrador propio para impedir que una cantidad de insumo dudosa
+  deje un menú de lotes utilizable. No altera los 17 conformes ni cierra la OP.
 
 ### 2026-12-01
 - WhatsApp pide las cajas y tapas realmente usadas, incluido cero, antes de la confirmación final.

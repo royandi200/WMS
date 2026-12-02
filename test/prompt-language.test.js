@@ -35,7 +35,6 @@ test('WMS classifier prompt preserves the active close and separates edits from 
   assert.match(close, /aunque hable primero de los insumos[^\n]+`reporte_cierre`/u);
   assert.match(close, /Si corrige el terminado y una partida ya registrada[^\n]+el campo de terminado y `material`/u);
   assert.match(close, /Si el insumo está pendiente de lote[^\n]+`reporte_cierre`[^\n]+`CORREGIR_REPOSICION_PENDIENTE`/u);
-  assert.match(prompt.split('## Variables de BuilderBot')[0], /Conteo no decidido en un cierre[^\n]*"aclarar":"conteo_conformes"[^\n]*No uses `MODO_CHARLA`/u);
 });
 
 test('WMS classifier prompt keeps replenishment replies separate from draft edits', () => {
@@ -59,7 +58,6 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(contract, /"reporte_cierre":\{"terminado":\{"motivo_merma_pt":"empaque deformado"[^\n]+"reposicion":\{"intencion":"CORREGIR_REPOSICION_PENDIENTE","producto":"tapas","cantidad":2/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /DESCARTAR_ORIGEN_REPOSICION[^\n]+No uses `BUSCAR_LOTES` sin filtro/u);
   assert.match(contract, /"intencion":"DESCARTAR_ORIGEN_REPOSICION","producto":"tapas","ubicacion_descartada":"A8"/u);
-  assert.match(prompt.split('## Variables de BuilderBot')[0], /CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]+No uses `conteo_conformes`/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /el segundo lote que me mostraste[^\n]+"intencion":"ELEGIR_LOTE_REPOSICION","opcion":2[^\n]+lista vigente del borrador/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Cantidad de una reposición con lote ya registrado[^\n]+"intencion":"CORREGIR_CANTIDAD_REPOSICION_REGISTRADA","producto":"tapas","cantidad":2[^\n]+No envíes lote, ubicación, motivo/u);
   assert.match(prompt.split('## Variables de BuilderBot')[0], /Buscar y elegir otro lote de una partida registrada[^\n]+"intencion":"BUSCAR_LOTES","producto":"tapas","ubicacion":"B11"[^\n]+`ELEGIR_LOTE_REPOSICION`[^\n]+nunca confirma el cierre/u);
@@ -76,15 +74,40 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.equal(sample.reposicion.intencion, 'CORREGIR_CANTIDAD_REPOSICION_REGISTRADA');
   assert.equal(sample.reposicion.cantidad, 1);
   assert.deepEqual(Object.keys(sample.reposicion), ['intencion', 'producto', 'cantidad', 'evidencia']);
-  assert.match(contract, /"intencion":"CANTIDAD_REPOSICION_POR_VERIFICAR","producto":"tapas","evidencia":/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });
 
-test('WMS classifier prioritizes a new replenishment and an uncertain material count', () => {
+test('WMS classifier prioritizes a new replenishment over a lookup for its missing lot', () => {
   const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
   const priority = prompt.split('## Variables de BuilderBot')[0];
-  assert.match(priority, /nuevo reporte de una búsqueda de lote[^\n]*REGISTRAR_REPOSICION[^\n]*aun si pide ayuda para cotejar el lote/u);
-  assert.match(priority, /cantidad de insumo por verificar[^\n]*CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]*no uses `conteo_conformes`/u);
+  assert.match(priority, /nuevo reporte de una búsqueda de lote[^\n]*sin dejar su cantidad en duda[^\n]*REGISTRAR_REPOSICION[^\n]*aun si pide ayuda para cotejar el lote/u);
+});
+
+test('C03 logs 23824 and 23854: a material recount is neither a draft edit nor a lot query', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const priority = prompt.split('## Variables de BuilderBot')[0];
+  const rule = priority.split('**Conteo no decidido en un cierre.**')[1]
+    ?.split(/\r?\n\r?\n\*\*/u)[0];
+  assert.ok(rule);
+  const message = 'Volví a mirar y no estoy seguro de cuántas tapas cambié. Todavía no anotes un número; voy a contarlas otra vez.';
+  const line = rule.split(/\r?\n/u).find(value => value.startsWith('`{"kw":"g0m@s"'));
+  assert.ok(line);
+  const envelope = JSON.parse(line.slice(1, -1));
+  assert.equal(envelope['@ction'], 'CERRAR_ORDEN_PRODUCCION');
+  for (const key of ['body', 'text', 'query']) assert.equal(envelope[key], message);
+  assert.deepEqual(envelope.params, {
+    avance_materiales: { intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: 'tapas', evidencia: message },
+  });
+  assert.match(rule, /objeto de la duda, no el verbo[^\n]*«reponer»[^\n]*«cambiar»/u);
+  assert.match(rule, /Solo una duda sobre cuántas unidades del producto terminado quedaron conformes[^\n]*"aclarar":"conteo_conformes"/u);
+  assert.match(rule, /Si la duda es solo sobre el lote[^\n]*`BUSCAR_LOTES`/u);
+  assert.match(rule, /Si afirma una cantidad inequívoca[^\n]*registro o corrección/u);
+  assert.match(rule, /Si no puedes identificar el objeto o el turno mezcla la duda[^\n]*`aclarar: "campo"`[^\n]*sin cambiar datos/u);
+  assert.match(rule, /No uses `MODO_CHARLA`/u);
+  assert.equal(prompt.match(/\*\*Conteo no decidido en un cierre\.\*\*/gu)?.length, 1);
+  assert.equal(prompt.match(/"intencion":"CANTIDAD_REPOSICION_POR_VERIFICAR"/gu)?.length, 1);
+  assert.match(prompt, /Si el conteo sigue en duda, aplica «Conteo no decidido en un cierre»/u);
+  assert.doesNotMatch(prompt, /«ocho o nueve, no sé» usa `aclarar: "conteo_conformes"`/u);
 });
 
 test('log 23830: the split inquiry is a nested picking intent, not a webhook action', () => {

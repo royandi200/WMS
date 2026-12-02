@@ -10,6 +10,7 @@ let latestStartedNotice = null;
 let latestReleasedNotice = null;
 let lastWorkflowAction = null;
 let closeLotOptions = null;
+let closeMaterial = null;
 let inactiveCloseLocation = null;
 let pickReview = null;
 let pickAllocations = null;
@@ -84,7 +85,8 @@ require.cache[dbPath] = {
         if (/FROM ordenes_produccion op JOIN productos p/u.test(sql)) return [[{
           id: params[0], codigo_orden: `OP-20260924-${String(params[0]).padStart(6, '0')}`,
           estado: 'EN_PROCESO',
-          cantidad_planeada: params[0] === 103 ? '10.000' : params[0] === 101 ? '3.000' : '2.000', producto_id: 74,
+          cantidad_planeada: params[0] === 113 && closeMaterial ? '20.000'
+            : params[0] === 103 ? '10.000' : params[0] === 101 ? '3.000' : '2.000', producto_id: 74,
           sku: '00102-PTASH60', producto: 'ASHWAGANDHA X 60',
         }]];
         if (/FROM ordenes_produccion op\s+LEFT JOIN usuarios/u.test(sql)) return [[{
@@ -94,7 +96,7 @@ require.cache[dbPath] = {
           const code = String(params[0]).toUpperCase();
           return [code === inactiveCloseLocation ? [] : [{ codigo: code }]];
         }
-        if (/FROM produccion_materiales pm JOIN productos/u.test(sql)) return [[{
+        if (/FROM produccion_materiales pm JOIN productos/u.test(sql)) return [closeMaterial ? [closeMaterial] : [{
           producto_id: 6, unidad: 'und', sku: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO',
         }]];
         if (pickAllocations && /FROM producto_aliases pa/u.test(sql) && params[0] === 'gomas') {
@@ -110,6 +112,10 @@ require.cache[dbPath] = {
         if (pickAllocations && /FROM producto_aliases pa/u.test(sql) && params[0] === 'tapas'
           && pickAllocations.some(row => row.producto_id === 1)) return [[{
           id: 1, siigo_code: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO', unit_label: 'und', alias: 'tapas',
+        }]];
+        if (closeMaterial && /FROM producto_aliases pa/u.test(sql)) return [[{
+          id: closeMaterial.producto_id, siigo_code: closeMaterial.sku, nombre: closeMaterial.nombre,
+          unit_label: closeMaterial.unidad, alias: 'tapas',
         }]];
         if (/FROM producto_aliases pa/u.test(sql)) return [[{
           id: 6, siigo_code: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO',
@@ -1015,6 +1021,111 @@ test('log 23824: la duda sobre las tapas cambiadas invalida las opciones, no el 
   } finally {
     lastWorkflowAction = null;
     closeDraft = null;
+  }
+});
+
+test('log 23854: no dejar vigente el lote de B12 con cantidad de tapas por verificar', async t => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const material = { producto_id: 6, unidad: 'und', sku: '00003-TPGG', nombre: 'TAPA TARRO GRANDE GRIS x 120' };
+  const pending = { sku: material.sku, producto: material.nombre, unidad: material.unidad,
+    cantidad: 2, motivo: 'las originales tenían la rosca deformada', lote: null, ubicacion: 'B12' };
+  const initial = { orderId: 113, conforming: 17, waste: 2, wasteClassified: true, reason: 'sello abierto',
+    location: 'C7', materials: [], materialPending: pending, materialsAnswered: false, reviewShown: false,
+    materialChoice: { target: 'pending', sku: pending.sku, producto: pending.producto, cantidad: 2,
+      unidad: 'und', ubicacion: 'B12', page: 0, options: [{ lote: 'QA-LOTE-B12', ubicacion: 'B12' }] } };
+  const stored = JSON.stringify(initial);
+  const wrongCount = evidencia => ({ editar_borrador: true, aclarar: 'conteo_conformes', evidencia });
+  const audio = 'Volví a mirar y no estoy seguro de cuántas tapas cambié. Todavía no anotes un número; voy a contarlas otra vez';
+  const reset = (last = action, role = 'recepcion_cierre') => {
+    user.rol_nombre = role;
+    user.roles = [role];
+    closeDraft = stored;
+    closeDraftUserId = user.id;
+    closeMaterial = material;
+    lastWorkflowAction = last;
+    writes.length = 0;
+  };
+  const assertNoInventory = () => assert.ok(!writes.some(({ sql }) => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(sql)));
+  try {
+    await t.test('el JSON equivocado se corrige por el objeto nombrado en el audio actual', async () => {
+      reset();
+      const decorated = `{name}="Prueba"\n[Wednesday, December 2, 2026 17:50:49]: ${audio}`;
+      const { body } = await invoke(action, decorated, wrongCount(audio), audio, true);
+      assert.equal(body.ok, true, body.mensaje);
+      assert.match(body.mensaje, /cuántas.*tapa[^?]*repusiste/iu);
+      assert.doesNotMatch(body.mensaje, /producto terminado|elige lote|confirmo cierre/iu);
+      assert.equal(body.context.close_material_intent, 'CANTIDAD_REPOSICION_POR_VERIFICAR');
+      assert.equal(body.context.inventory_changed, false);
+      const { materialPending, materialChoice, lotValidationMessage, ...draft } = JSON.parse(closeDraft);
+      const { materialPending: _pending, materialChoice: _options, ...unchanged } = initial;
+      assert.deepEqual(draft, unchanged);
+      assert.equal(materialChoice, null);
+      assert.equal(materialPending.quantityNeedsVerification, true);
+      assert.equal(materialPending.cantidad, null);
+      assert.equal(materialPending.lote, null);
+      assert.equal(materialPending.ubicacion, 'B12');
+      assert.equal(materialPending.motivo, pending.motivo);
+      assertNoInventory();
+
+      const previous = closeDraft;
+      const selection = 'opción 1';
+      const stale = await invoke(action, selection, { avance_materiales: {
+        intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 1, evidencia: selection,
+      } });
+      assert.equal(stale.body.ok, false);
+      assert.equal(closeDraft, previous);
+      assertNoInventory();
+
+      await invoke(action, 'Confirmo cierre OP ID 113');
+      assert.equal(closeDraft, previous, 'no se puede cerrar si la cantidad del insumo está por verificar');
+      assertNoInventory();
+    });
+
+    for (const [name, text] of [
+      ['conteo del terminado con mención incidental de las tapas', 'No sé cuántas quedaron conformes. Las tapas ya las comprobé.'],
+      ['duda de lote, no de cantidad', 'Sé que fueron dos tapas. No estoy seguro del lote de las tapas.'],
+      ['dudas de ambos conteos', 'No sé cuántas tapas cambié. Tampoco sé cuántas quedaron conformes.'],
+      ['mención del insumo fuera del fragmento de duda', 'No sé cuántas quedaron bien. Con las tapas no hay ningún cambio.'],
+    ]) await t.test(name, async () => {
+      reset();
+      await invoke(action, text, wrongCount(text), text, true);
+      assert.equal(closeDraft, stored);
+      assertNoInventory();
+    });
+
+    await t.test('un fragmento del modelo no oculta una duda del terminado en el audio completo', async () => {
+      reset();
+      const fragment = 'No sé cuántas tapas cambié';
+      const text = `${fragment}. Tampoco sé cuántas quedaron conformes.`;
+      await invoke(action, text, wrongCount(fragment), text, true);
+      assert.equal(closeDraft, stored);
+      assertNoInventory();
+    });
+
+    await t.test('una referencia a otra OP no puede invalidar la propuesta de la OP 113', async () => {
+      reset();
+      const text = `Para la OP ID 112: ${audio}`;
+      await invoke(action, text, wrongCount(audio), text, true);
+      assert.equal(closeDraft, stored);
+      assertNoInventory();
+    });
+
+    for (const [name, last, role, transport] of [
+      ['recepción como flujo más reciente', 'AVANZAR_RECEPCION_GUIADA_OC', 'recepcion_cierre', audio],
+      ['alistador sin permiso de cierre', action, 'alistador', audio],
+      ['evidencia generada por el modelo que no está en el audio', action, 'recepcion_cierre', 'Verifica el borrador'],
+    ]) await t.test(name, async () => {
+      reset(last, role);
+      await invoke(action, audio, wrongCount(audio), transport, true);
+      assert.equal(closeDraft, stored);
+      assertNoInventory();
+    });
+  } finally {
+    closeDraft = null;
+    closeMaterial = null;
+    lastWorkflowAction = null;
+    user.rol_nombre = 'admin';
+    delete user.roles;
   }
 });
 

@@ -1915,20 +1915,23 @@ module.exports = async (req, res) => {
       const countText = independentText || contractUserText;
       const finishedCountUncertain = isUncertainConformingCount(countText);
       const finishedCountQuestion = structuredCountQuestion || finishedCountUncertain;
-      const checkPendingMaterial = (structuredCountQuestion || ['UNKNOWN', 'MODO_CHARLA'].includes(action))
-        && !finishedCountUncertain && hasUncertainReplacementQuantity(independentText);
+      const checkPendingMaterial = structuredCountQuestion || (!finishedCountUncertain
+        && ['UNKNOWN', 'MODO_CHARLA'].includes(action) && hasUncertainReplacementQuantity(independentText));
       const draft = (finishedCountQuestion || checkPendingMaterial) ? await pendingCloseDraft(db, user.id) : null;
       if (draft?.orderId) {
         if (structuredCountQuestion) {
           checkDraftFields(params, ['editar_borrador', 'evidencia', 'aclarar'], 'Resuelve la duda antes de editar el borrador.');
           assertDraftEvidence(countText, params.evidencia);
         }
+        const evidence = structuredCountQuestion ? params.evidencia : independentText;
         const product = checkPendingMaterial ? unresolvedReplacementCountSubject(independentText, draft.materialPending) : null;
-        if (product) {
-          replacementCountRecovery = { text: independentText, source: structuredCountQuestion ? params.aclarar : action };
+        if (product && (!structuredCountQuestion
+          || unresolvedReplacementCountSubject(evidence, draft.materialPending) === product)) {
+          replacementCountRecovery = { text: independentText, source: structuredCountQuestion ? params.aclarar : action,
+            pending: draft.materialPending };
           action = 'CERRAR_ORDEN_PRODUCCION';
           params = { id_orden: draft.orderId, avance_materiales: {
-            intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: product, evidencia: independentText,
+            intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: product, evidencia: evidence,
           } };
         } else if (finishedCountQuestion) {
           // Clarifications never advance the guide or regenerate a pending lot choice.
@@ -1942,9 +1945,14 @@ module.exports = async (req, res) => {
       }
     }
 
-    const handleCloseDraft = async (userText, recoveredAction = null) => {
+    const handleCloseDraft = async (userText, recoveredAction = null, recoveredReplacementCount = null) => {
+      const implicitContext = await lastProcessedWorkflowAction(db, from,
+        { includeOtherWorkflows: Boolean(recoveredReplacementCount) }) === action;
+      if (recoveredReplacementCount && !implicitContext) {
+        throw draftInputError('Retoma el borrador de cierre antes de verificar esa cantidad. No cambié el borrador.');
+      }
       const result = await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
-        implicitContext: await lastProcessedWorkflowAction(db, from) === action,
+        implicitContext, recoveredReplacementCount,
         recoveredEnvelope: envelope.closeJson === 'trailing-brace' });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const context = { inventory_changed: false,
@@ -1969,7 +1977,7 @@ module.exports = async (req, res) => {
     }
 
     if (replacementCountRecovery) {
-      return await handleCloseDraft(replacementCountRecovery.text, replacementCountRecovery.source);
+      return await handleCloseDraft(replacementCountRecovery.text, replacementCountRecovery.source, replacementCountRecovery.pending);
     }
     if (envelope.closeJson === 'trailing-brace') {
       if (!hasCapability(userRoles, capabilityForAction(action))) throw draftInputError('No tienes permiso para editar este borrador.');

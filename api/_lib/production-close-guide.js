@@ -164,13 +164,14 @@ function ambiguousConformingQuantity(text) {
   return match ? quantity(match[1]) : null;
 }
 
-function isUncertainConformingCount(text) {
+function isUncertainConformingCount(text, { explicitCountTarget = false } = {}) {
   const raw = normalize(closeUtterance(text)).replace(/\bno\s+conformes?\b/gu, 'rechazos');
   const target = '(?:unidades?\\s+)?(?:conformes?|buen[oa]s?)';
   const alternatives = new RegExp(`\\b${NUMBER}\\s+(?:${target}\\s+[ou]\\s+${NUMBER}|[ou]\\s+${NUMBER}\\s+${target})\\b`, 'u');
   const hedge = '(?:no (?:se|recuerdo|tengo claro)|no (?:estoy|estamos) segur[oa]s?|tengo dudas?|dudo)';
   const result = '(?:quedaron|salieron|fueron|eran)';
-  const doubt = new RegExp(`\\b${hedge}\\s+(?:(?:de|sobre|del)\\s+)?(?:si\\s+(?:${result}\\s+)?${NUMBER}\\s+${target}|cuantas?\\s+(?:${result}\\s+)?${target}|(?:el\\s+)?conteo)\\b`, 'u');
+  const count = explicitCountTarget ? `conteo\\s+(?:de|del)\\s+(?:(?:los|las)\\s+)?${target}` : 'conteo';
+  const doubt = new RegExp(`\\b${hedge}\\s+(?:(?:de|sobre|del)\\s+)?(?:si\\s+(?:${result}\\s+)?${NUMBER}\\s+${target}|cuantas?\\s+(?:${result}\\s+)?${target}|(?:el\\s+)?${count})\\b`, 'u');
   const estimate = new RegExp(`\\b(?:creo que|puede que|tal vez|quizas?)\\s+${result}\\s+${NUMBER}\\s+${target}\\b`, 'u');
   return alternatives.test(raw) || doubt.test(raw) || estimate.test(raw);
 }
@@ -181,13 +182,40 @@ function hasUncertainReplacementQuantity(text) {
     && /\b(?:no se|no recuerdo|no tengo clar[oa]|no (?:estoy|estamos) segur[oa]s?|tengo dudas?)\s+(?:(?:de|sobre|del)\s+)?(?:cuant[oa]s?|(?:la\s+)?cantidad|(?:el\s+)?conteo)\b/u.test(raw);
 }
 
+const COUNT_DOUBT = /\b(?:(?:no|tampoco) (?:se|recuerdo|tengo clar[oa]|tengo certeza|(?:estoy|estamos) (?:del todo )?segur[oa]s?|puedo (?:asegurar|confirmar|precisar))|tengo dudas?|dudo)\b/u;
+const COUNT_SUBJECT = /\b(?:cuant[oa]s?(?: (?:unidades?|und) de)?|(?:cantidad|conteo|numero) (?:de|del)) (?:(?:el|la|las|los|sku) )*([a-z0-9_-]+)/u;
+const OTHER_DRAFT_SUBJECT = /\b(?:conformes?|no conformidad|producto terminado|mermas?|lotes?|origen|ubicaciones?|buen estado|quedaron bien|salieron bien)\b/u;
+
 function unresolvedReplacementCountSubject(text, pending) {
-  if (!pending?.sku || pending.lote) return null;
-  const noun = normalize(pending.producto).split(' ')[0];
-  return String(text).match(/[\p{L}\p{N}_-]+/gu)?.find(token => {
-    const normalized = normalize(token);
-    return normalized === normalize(pending.sku) || (noun && [noun, `${noun}s`, `${noun}es`].includes(normalized));
-  }) ?? null;
+  if (!pending?.sku || pending.lote || isUncertainConformingCount(text, { explicitCountTarget: true })) return null;
+  const noun = normalize(pending.producto).match(/^[a-z0-9_-]+/u)?.[0];
+  const names = new Set([normalize(pending.sku), ...(noun ? [noun, `${noun}s`, `${noun}es`] : [])]);
+  const clauses = closeUtterance(text).split(/[\r\n,;.!?¿¡]+/u).map(normalize).filter(Boolean);
+  let subject = null;
+  for (const [index, clause] of clauses.entries()) {
+    const doubt = COUNT_DOUBT.exec(clause);
+    if (!doubt) {
+      if (subject && (/^(?:ni|tampoco)\b/u.test(clause)
+        || /^(?:y|o) (?:que|cual(?:es)?|cuant[oa]s?)\b/u.test(clause))) return null;
+      continue;
+    }
+    const scope = clause.slice(doubt.index + doubt[0].length).trim();
+    if (OTHER_DRAFT_SUBJECT.test(scope) || COUNT_DOUBT.test(scope)) return null;
+    let countScope = scope.replace(/^(?:(?:exactamente|bien|todavia|aun) )?(?:(?:de|sobre|del|con|acerca de) )?(?:(?:la|el) )?/u, '');
+    const elliptical = /^cuant[oa]s?(?: (?:eran|fueron))?$/u.test(countScope);
+    // An elliptical count can refer only to the quantity named in the immediately preceding clause.
+    if (elliptical) {
+      countScope = clauses[index - 1] || '';
+      if (OTHER_DRAFT_SUBJECT.test(countScope)) return null;
+    }
+    const target = COUNT_SUBJECT.exec(countScope);
+    if (!target || (!elliptical && target.index !== 0) || !names.has(target[1])) return null;
+    const rest = countScope.slice(target.index + target[0].length);
+    if (/^ (?:y|o|u|e)\b/u.test(rest) || /\bni\b/u.test(rest) || COUNT_SUBJECT.test(rest)) return null;
+    if (subject && subject !== target[1]) return null;
+    subject = target[1];
+  }
+  return subject;
 }
 
 function noReplacements(text) {
@@ -2261,6 +2289,10 @@ async function structuredCloseMaterialIntent(input) {
       }
       await selectLotChoice(db, draft, order, advance.opcion);
     } else if (holdsQuantity) {
+      if (input.recoveredReplacementCount
+        && JSON.stringify(draft.materialPending) !== JSON.stringify(input.recoveredReplacementCount)) {
+        throw guideError('La reposición pendiente cambió. Revisa el borrador antes de verificar su cantidad.');
+      }
       await holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (discardsOrigin) {
       await discardPendingReplacementOrigin(db, draft, order, rawText, advance, evidence);
@@ -2483,11 +2515,11 @@ async function viewCloseDraft(db, userId, rawText, params) {
 }
 
 async function advanceCloseGuide({ db, userId, from, rawText, params = {}, implicitContext = false,
-  requiredDraftOrderId = null, recoveredEnvelope = false }) {
+  requiredDraftOrderId = null, recoveredEnvelope = false, recoveredReplacementCount = null }) {
   rawText = closeUtterance(rawText);
   if (Object.hasOwn(params, 'ver_borrador')) return viewCloseDraft(db, userId, rawText, params);
   if (Object.hasOwn(params, 'reporte_cierre') || (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion'))) {
-    return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext, recoveredEnvelope });
+    return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext, recoveredEnvelope, recoveredReplacementCount });
   }
   if (params.editar_borrador === true) return editCloseDraft({ db, userId, from, rawText, params, implicitContext });
   const prior = await pendingCloseDraft(db, userId);
