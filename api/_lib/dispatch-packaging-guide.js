@@ -1,10 +1,12 @@
 const { resolveProductReference } = require('./product-references');
 const { allocatePackaging } = require('./dispatch-packaging');
 const { normalizeDispatchConfirmationText } = require('./dispatch-confirmation-input');
+const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields } = require('./builderbot-draft-input');
 
 const NUMBER_WORDS = { cero: 0, un: 1, una: 1, uno: 1, dos: 2, tres: 3,
   cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
 const NUMBER = '(\\d+|cero|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)';
+const TEXT_DISPATCH_ID = String.raw`(?:\b(?:despacho|dsp)\s*(?:id\s*)?|\bid\s*|\b(?=3q\s*-))(3q\s*-\s*)?(\d+)\b`;
 
 function normalize(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/gu, '')
@@ -122,18 +124,123 @@ function boxOptions(boxes) {
     ...boxes.map((box, i) => `${i + 1}. ${box.name} (${box.sku})`)].join('\n');
 }
 
-async function resolveBox(db, boxes, term) {
+async function resolveBox(db, boxes, term, { approximate = true } = {}) {
   if (!term) return null;
   try {
     const product = await resolveProductReference(db, term, {
       productIds: boxes.map(row => row.id), allowContextualPartial: true,
-      allowScopedApproximate: true,
+      allowScopedApproximate: approximate,
     });
     return boxes.find(row => Number(row.id) === Number(product.id)) || null;
   } catch (error) {
     if (['PRODUCT_REFERENCE_NOT_FOUND', 'PRODUCT_REFERENCE_AMBIGUOUS'].includes(error.code)) return null;
     throw error;
   }
+}
+
+function declaresNoPackaging(text) {
+  const prefix = `(?:(?:para (?:el )?)?${TEXT_DISPATCH_ID}|corrijo|correccion|aclaro)`;
+  const statement = normalize(text)
+    .replace(new RegExp(`^(?:${prefix}[,:;\\s]+)+`, 'u'), '')
+    .replace(new RegExp(`(?:[,;]\\s*|\\s+para (?:el )?)${TEXT_DISPATCH_ID}[.!]?$`, 'u'), '')
+    .replace(/[.!]+$/u, '');
+  const nonUse = '(?:no (?:use|usamos|utilice|utilizamos|consumi|consumimos|lleva|llevo|se (?:uso|usaron|utilizo|utilizaron))|sin)';
+  const lids = 'tapas?(?: (?:de caja )?master)?';
+  return new RegExp(`^(?:${nonUse} (?:(?:ni|ninguna) )?cajas? ni (?:ninguna )?${lids}|${nonUse} (?:ningun )?embalaje(?: propio)?|(?:cero|0) cajas? (?:y|ni) (?:cero|0) ${lids}|sin cajas? y sin ${lids})$`, 'u').test(statement);
+}
+
+function contradictsNoPackaging(before, after) {
+  before = normalize(before);
+  after = normalize(after);
+  if (/[¿?]/u.test(`${before} ${after}`)
+    || /\b(?:si|no (?:es cierto|dije|digas) que|es falso que)[\s:"']*$/u.test(before)
+    || /^de\s+(?!(?:caja\s+)?master\b)/u.test(after)) return true;
+  const quantities = new RegExp(`\\b${NUMBER}\\s*(?:(?:und|unidades?)\\s+)?(?:de\\s+)?(?:cajas?|tapas?)\\b`, 'gu');
+  const context = `${before} ${after}`;
+  return [...context.matchAll(quantities)].some(([, qty]) => number(qty) > 0)
+    || /\b(?:use|usamos|utilice|utilizamos|consumi|consumimos)\s+(?:(?:las?|unas?|algunas?)\s+)?(?:cajas?|tapas?)\b/u.test(context);
+}
+
+function replacementEvidence(intent, evidence) {
+  const hasPrevious = Object.hasOwn(intent, 'caja_anterior');
+  const aliases = hasPrevious ? [intent.caja_nueva, intent.caja_anterior] : [intent.caja_nueva];
+  const spans = aliases.every(alias => typeof alias === 'string' && alias.trim().length <= 200)
+    && draftEvidenceSpans(evidence, aliases);
+  if (!spans || spans.some(([start, end]) => /[\p{L}\p{N}_-]$/u.test(evidence.slice(0, start))
+    || /^[\p{L}\p{N}_-]/u.test(evidence.slice(end)))) {
+    throw guideError('Indica literalmente en el mensaje las referencias de caja que quieres cambiar.');
+  }
+  if (Object.hasOwn(intent, 'cantidad')) {
+    const [[start, end]] = spans;
+    // Tie the count to the new box, not to the old box, a SKU, or the dispatch ID.
+    const before = normalize(evidence.slice(0, start));
+    const after = normalize(evidence.slice(end));
+    const countUnit = /^cajas?\b/u.test(normalize(intent.caja_nueva)) ? '' : '\\s+(?:(?:de )?cajas?(?: master)?|und|unidades?)';
+    const prefix = new RegExp(`(?<![\\p{L}\\p{N}\\p{Pd}_.,+/])${NUMBER}${countUnit}(?:\\s+(?:de|del|la|las))*$`, 'u');
+    const suffix = new RegExp(`^[:(]?\\s*${NUMBER}\\s+(?:cajas?|und|unidades?)\\b`, 'u');
+    const preceding = prefix.exec(before);
+    const countAfterId = preceding && /\b(?:id|dsp|despacho)\s*$/u.test(before.slice(0, preceding.index));
+    const mentioned = [countAfterId ? null : preceding?.[1], suffix.exec(after)?.[1]].filter(value => value != null);
+    if (!Number.isSafeInteger(intent.cantidad) || intent.cantidad <= 0 || !mentioned.length
+      || mentioned.some(value => number(value) !== intent.cantidad)) {
+      throw guideError('Indica la cantidad entera positiva junto a la caja nueva.');
+    }
+  }
+}
+
+async function applyPackagingIntent(db, draft, rawText, intent) {
+  if (!draft) throw guideError('No hay un borrador de embalaje vigente para corregir.');
+  for (const [, prefix, id] of String(rawText || '').matchAll(new RegExp(TEXT_DISPATCH_ID, 'giu'))) {
+    if (Number(id) !== draft.referenceId || (prefix ? 'MAQUILA_3Q' : 'SIIGO') !== draft.type) {
+      throw guideError('Ese ID no coincide con el despacho cuyo embalaje está en curso.');
+    }
+  }
+  if (intent?.tipo !== 'REEMPLAZAR_CAJA' && intent?.tipo !== 'SIN_EMBALAJE') {
+    throw guideError('Indica si quieres reemplazar una caja o declarar que no usaste embalaje.');
+  }
+  const replace = intent.tipo === 'REEMPLAZAR_CAJA';
+  checkDraftFields(intent, replace ? ['tipo', 'caja_nueva', 'caja_anterior', 'cantidad', 'evidencia'] : ['tipo', 'evidencia'],
+    'La corrección de embalaje contiene campos que no corresponden.');
+  assertDraftEvidence(rawText, intent.evidencia);
+  const evidence = intent.evidencia.trim().normalize('NFC');
+  const text = String(rawText || '').trim().normalize('NFC');
+  const start = text.indexOf(evidence);
+  const before = text.slice(0, start);
+  const after = text.slice(start + evidence.length);
+  if ((/[\p{L}\p{N}_-]$/u.test(before) && /^[\p{L}\p{N}_-]/u.test(evidence))
+    || (/[\p{L}\p{N}_-]$/u.test(evidence) && /^[\p{L}\p{N}_-]/u.test(after))) {
+    throw guideError('La evidencia debe corresponder a palabras completas del mensaje.');
+  }
+  if (replace) replacementEvidence(intent, evidence);
+  else if (!declaresNoPackaging(evidence) || /[¿?]/u.test(evidence) || contradictsNoPackaging(before, after)) {
+    throw guideError('Indica explícitamente que no usaste cajas ni tapas de caja máster.');
+  }
+  if (await assertPendingDispatch(db, draft) !== 'PENDIENTE') {
+    throw guideError('El despacho ya está confirmado; no se modificó el borrador.');
+  }
+
+  if (replace) {
+    const boxes = await catalog(db, 'CAJA');
+    const previous = intent.caja_anterior == null ? null
+      : await resolveBox(db, boxes, intent.caja_anterior, { approximate: false });
+    const candidates = draft.boxes.filter(box => intent.caja_anterior == null || box.sku === previous?.sku);
+    if (candidates.length !== 1) throw guideError('Indica el alias o SKU de una sola caja ya declarada que quieres reemplazar.');
+    const next = await resolveBox(db, boxes, intent.caja_nueva, { approximate: false });
+    if (!next) throw guideError('Indica un alias o SKU inequívoco para la caja nueva.');
+    const [old] = candidates;
+    if (draft.boxes.some(box => box !== old && box.sku === next.sku)) {
+      throw guideError('La caja nueva ya está declarada en otra línea. Aclara qué caja y cantidad deben quedar.');
+    }
+    draft.boxes = draft.boxes.map(box => box === old ? {
+      productId: Number(next.id), sku: next.sku, name: next.name, quantity: intent.cantidad ?? old.quantity,
+    } : box);
+  } else {
+    draft.boxes = [];
+    draft.lidsDeclared = true;
+    draft.lidsQuantity = 0;
+  }
+  Object.assign(draft, { boxesDeclared: true, pendingBoxQty: null, lines: [],
+    reviewShown: false, reviewIncludesPicking: false });
 }
 
 async function dispatchPicking(db, draft) {
@@ -198,6 +305,11 @@ async function preview(db, draft) {
 async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   const text = normalizeDispatchConfirmationText(rawText);
   let draft = await pendingDispatchPackagingDraft(db, userId);
+  if (Object.hasOwn(params, 'intencion_embalaje')) {
+    checkDraftFields(params, ['intencion_embalaje'], 'Envía solo la intención de embalaje, sin ID ni confirmación interpretados.');
+    await applyPackagingIntent(db, draft, rawText, params.intencion_embalaje);
+    return reviewPackagingDraft(db, userId, draft);
+  }
   // Una respuesta de cantidad no debe cambiar de despacho por un ID heredado
   // o inventado en los parámetros del clasificador.
   let reference = dispatchReference(text, draft ? {} : params);
@@ -273,6 +385,11 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
     }
     if (parsed.noBoxes || parsed.lids != null) draft.reviewShown = false;
   }
+  return reviewPackagingDraft(db, userId, draft);
+}
+
+async function reviewPackagingDraft(db, userId, draft) {
+  const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   if (!draft.boxesDeclared) {
     await saveDraft(db, userId, draft);
     return { message: `📦 ¿Cuántas cajas usaste para el despacho ID ${ref} y de qué tipo? Puedes indicar el nombre o SKU de cada caja y cuántas tapas de caja máster usaste. Si no usaste embalaje propio, di «0 cajas y 0 tapas».\nNo se modificó inventario.`, draft };

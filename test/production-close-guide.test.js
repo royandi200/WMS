@@ -6,6 +6,9 @@ const {
 } = require('../api/_lib/production-close-guide');
 const { hasProductionCloseIntent } = require('../api/_lib/production-close-input');
 
+const grayCap = { producto_id: 703, unidad: 'und', sku: '00003-TPGG', nombre: 'TAPA TARRO GRANDE GRIS x 120' };
+const otherGrayCap = { producto_id: 704, unidad: 'und', sku: 'QA-TAPA-GRIS', nombre: 'TAPA ROSCA GRIS' };
+
 test('distingue un conteo conforme dudoso de una corrección o una duda sobre el insumo', () => {
   for (const phrase of ['No sé cuántas conformes quedaron', 'Quizá quedaron ocho buenas',
     'No estoy seguro del conteo', 'Fueron ocho buenas o nueve, lo reviso', 'Salieron 8 o 9 unidades conformes']) {
@@ -20,7 +23,7 @@ test('distingue un conteo conforme dudoso de una corrección o una duda sobre el
 
 function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
   invalidLots = [], stockAvailable = 100, replacementOptions = null, withGomas = false,
-  withTarros = false,
+  withTarros = false, extraMaterials = [],
   stockLocations = {}, inactiveLocations = [] } = {}) {
   let stored = initialDraft;
   let freeStock = stockAvailable;
@@ -68,13 +71,15 @@ function fakeDb({ orderId = 97, planned = 2, initialDraft = null,
       }, { producto_id: 17, unidad: 'und', sku: '00017-ETASH60', nombre: 'ETIQUETA ASHWAGANDHA' },
       { producto_id: 35, unidad: 'und', sku: '00035-LNTP60', nombre: 'LINER TARRO x 60' },
       ...(withTarros ? [{ producto_id: 36, unidad: 'und', sku: '00006-TRP', nombre: 'TARRO CUADRADO x 60' }] : []),
-      ...(withGomas ? [{ producto_id: 50, unidad: 'g', sku: '00050-MPRO', nombre: 'GOMAS PROBIOTICOS' }] : [])]];
+      ...(withGomas ? [{ producto_id: 50, unidad: 'g', sku: '00050-MPRO', nombre: 'GOMAS PROBIOTICOS' }] : []),
+      ...extraMaterials]];
       if (sql.includes('FROM productos p') && sql.includes('LEFT JOIN skus')) {
         const products = [
           { id: 6, siigo_code: '00001-TPBI', nombre: 'TAPA TARRO CUADRADO BLANCO' },
           { id: 17, siigo_code: '00017-ETASH60', nombre: 'ETIQUETA ASHWAGANDHA' },
           { id: 35, siigo_code: '00035-LNTP60', nombre: 'LINER TARRO x 60' },
           ...(withTarros ? [{ id: 36, siigo_code: '00006-TRP', nombre: 'TARRO CUADRADO x 60' }] : []),
+          ...[grayCap, otherGrayCap].map(row => ({ id: row.producto_id, siigo_code: row.sku, nombre: row.nombre, unit_label: row.unidad })),
         ];
         const scoped = params.slice(3);
         return [products.filter(item => (!scoped.length || scoped.includes(item.id))
@@ -238,6 +243,106 @@ test('una reposición interpretada por el LLM admite una frase indirecta y no in
   assert.match(result.message, /Elige el lote que verificaste físicamente/u);
 });
 
+test('C02: tapas grises requiere un único material compatible en la OP y no elige el lote', async () => {
+  const initialDraft = { orderId: 113, materials: [], materialsAnswered: false, reviewShown: false };
+  const replacementOptions = [
+    { lote: 'TAPAS-B11', ubicacion: 'B11', disponible: 20 },
+    { lote: '2026-10-07-Tapa', ubicacion: 'B12', disponible: 20 },
+  ];
+  const evidence = 'Para reponer, agarré dos tapas grises del B doce. No anoté el código del lote.';
+  const send = (db, rawText = evidence) => advanceCloseGuide({ db, userId: 7, implicitContext: true,
+    rawText, params: { avance_materiales: { intencion: 'REGISTRAR_REPOSICION', items: [{
+      producto: 'tapas grises', cantidad: 2, ubicacion: 'B12', evidencia: rawText,
+    }] } },
+  });
+  const opener = extraMaterials => fakeDb({ orderId: 113, planned: 20, initialDraft, replacementOptions, extraMaterials });
+  const wrongCategory = { producto_id: 705, unidad: 'und', sku: 'QA-LINER', nombre: 'LINER PARA TAPA GRIS' };
+  for (const [materials, error] of [[[], /No identifiqué el material/u],
+    [[wrongCategory], /No identifiqué el material/u], [[grayCap, otherGrayCap], /varios productos/u]]) {
+    const db = opener(materials);
+    await assert.rejects(send(db), error);
+    assert.equal(db.writes.length, 0);
+    assert.equal(db.queries.some(sql => sql.includes('FROM stock s JOIN lots l')), false);
+    assert.equal(db.queries.some(sql => sql.includes('LEFT JOIN skus')), false);
+  }
+
+  const db = opener([grayCap, grayCap]);
+  await assert.rejects(send(db, 'Agarré dos tapas blancas del B doce.'), /qué insumo/u);
+  assert.equal(db.writes.length, 0);
+  const result = await send(db);
+  assert.equal(result.materialIntent, 'REGISTRAR_REPOSICION');
+  assert.equal(result.params, undefined);
+  assert.equal(result.draft.materialPending.sku, grayCap.sku);
+  assert.equal(result.draft.materialPending.cantidad, 2);
+  assert.equal(result.draft.materialPending.lote, null);
+  assert.equal(result.draft.materialPending.ubicacion, 'B12');
+  assert.deepEqual(result.draft.materials, []);
+  assert.equal(result.draft.reviewShown, false);
+  assert.deepEqual(result.draft.materialChoice.options.map(option => option.lote), ['2026-10-07-Tapa']);
+  assert.match(result.message, /Elige el lote que verificaste físicamente/u);
+  assert.doesNotMatch(result.message, /TAPAS-B11|confirmo cierre/u);
+  assert.deepEqual(db.aliasTerms, []);
+  assert.equal(db.writes.length, 1);
+  assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+});
+
+test('C03: el conteo dudoso invalida la cantidad y el menú hasta recibir un conteo comprobado', async () => {
+  const pending = { sku: grayCap.sku, producto: grayCap.nombre, cantidad: 2, unidad: 'und',
+    lote: null, ubicacion: 'B12', motivo: 'ruptura' };
+  const replacementOptions = [
+    { lote: 'TAPAS-2', ubicacion: 'B12', disponible: 2 },
+    { lote: 'TAPAS-5', ubicacion: 'B12', disponible: 5 },
+  ];
+  const initialDraft = { orderId: 113, conforming: 18, waste: 2, wasteClassified: true, reason: 'sello abierto',
+    location: 'C7', materials: [], materialsAnswered: false, reviewShown: false, materialPending: pending,
+    materialChoice: { target: 'pending', sku: grayCap.sku, cantidad: 2, ubicacion: 'B12', options: replacementOptions } };
+  const db = fakeDb({ orderId: 113, planned: 20, initialDraft, replacementOptions, extraMaterials: [grayCap] });
+  const send = (rawText, advance) => advanceCloseGuide({ db, userId: 7, rawText, implicitContext: true,
+    params: advance ? { avance_materiales: { evidencia: rawText, ...advance } } : {} });
+  const hold = { intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: 'tapas grises' };
+  const raw = 'Volví a mirar y no estoy seguro de cuántas tapas grises cambié. Todavía no anotes un número.';
+  const stockQueries = () => db.queries.filter(sql => sql.includes('FROM stock s JOIN lots l')).length;
+  await assert.rejects(send(raw, { ...hold, evidencia: 'No sé cuántas tapas grises repuse.' }), /Dime qué dato/u);
+  await assert.rejects(send(raw, { ...hold, producto: undefined }), /insumo/u);
+  await assert.rejects(send('No sé cuántos liners repuse.', { ...hold, producto: 'liners' }), /no corresponde/u);
+  assert.equal(db.writes.length, 0);
+
+  const held = await send(raw, hold);
+  assert.equal(held.materialIntent, hold.intencion);
+  assert.deepEqual(held.draft.materialPending, { ...pending, cantidad: null, quantityNeedsVerification: true,
+    quantityLookupLocation: 'B12' });
+  assert.equal(held.draft.materialChoice, null);
+  assert.match(held.message, /Cuántas und de TAPA TARRO GRANDE GRIS x 120 repusiste/u);
+  assert.doesNotMatch(held.message, /producto terminado|elige lote|confirmo cierre/u);
+
+  await assert.rejects(send('opción 1', { intencion: 'ELEGIR_LOTE_REPOSICION', opcion: 1 }), /después de comprobar/u);
+  await assert.rejects(send('Busca las opciones de B12', { intencion: 'BUSCAR_LOTES', ubicacion: 'B12' }), /después de comprobar/u);
+  const correct = { intencion: 'CORREGIR_REPOSICION_PENDIENTE', producto: 'tapas grises', cantidad: 2 };
+  await assert.rejects(send('Creo que repuse dos tapas grises.', { ...correct, evidencia: 'repuse dos tapas grises' }), /nueva cantidad/u);
+  await assert.rejects(send('Repuse dos tapas grises o tres.', { ...correct, evidencia: 'Repuse dos tapas grises' }), /nueva cantidad/u);
+  const attempt = await send('Confirmo cierre OP ID 113');
+  assert.equal(attempt.params, undefined);
+  assert.deepEqual(attempt.draft, held.draft);
+  assert.equal(stockQueries(), 0);
+  assert.equal(db.writes.length, 1);
+
+  const verified = await send('Para la OP ID 113, ya comprobé: repuse tres tapas grises.', {
+    ...correct, cantidad: 3, evidencia: 'repuse tres tapas grises',
+  });
+  assert.equal(verified.params, undefined);
+  assert.deepEqual(verified.draft.materialPending, { ...pending, cantidad: 3 });
+  assert.equal(verified.draft.materialChoice.cantidad, 3);
+  assert.deepEqual(verified.draft.materialChoice.options.map(option => option.lote), ['TAPAS-5']);
+  assert.deepEqual(verified.draft.materials, []);
+  assert.equal(verified.draft.conforming, 18);
+  assert.equal(verified.draft.waste, 2);
+  assert.equal(verified.draft.location, 'C7');
+  assert.equal(verified.draft.reviewShown, false);
+  assert.equal(stockQueries(), 1);
+  assert.equal(db.writes.length, 2);
+  assert.ok(db.writes.every(sql => sql.includes('INSERT INTO produccion_cierre_borradores')));
+});
+
 test('la reposición sin lote acepta B once como B11 solo si el origen es claro y está activo', async () => {
   const initialDraft = {
     orderId: 113, conforming: 18, waste: 2, reason: 'la tapa no selló', wasteClassified: true, location: 'C2',
@@ -257,6 +362,7 @@ test('la reposición sin lote acepta B once como B11 solo si el origen es claro 
   });
   for (const phrase of [
     'Saqué tres tapas, pero no de la B once.',
+    'Saqué tres tapas, pero no del B once.',
     'Saqué tres tapas de la B once o la B doce, no recuerdo.',
     'Saqué tres tapas de la B once y la B doce.',
     'Saqué tres tapas de la B once o de B12.',

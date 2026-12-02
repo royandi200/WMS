@@ -12,6 +12,7 @@ let closeLotOptions = null;
 let inactiveCloseLocation = null;
 let pickReview = null;
 let pickAllocations = null;
+let dispatchPackagingDraft = null;
 const user = { id: 7, nombre: 'Operario QA', telefono: '573150000059', activo: 1,
   rol_nombre: 'admin', email: 'qa@wms.co' };
 
@@ -28,6 +29,20 @@ require.cache[dbPath] = {
         if (/FROM bodegas WHERE activa = 1/u.test(sql)) return [[{ id: 1 }]];
         if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft
           ? [{ payload_json: closeDraft }] : []];
+        if (dispatchPackagingDraft && /FROM despacho_embalaje_borradores/u.test(sql)) return [[{
+          tipo: 'SIIGO', referencia_id: 74, payload_json: JSON.stringify(dispatchPackagingDraft),
+        }]];
+        if (dispatchPackagingDraft && /SELECT id, estado FROM despachos/u.test(sql)) {
+          assert.deepEqual(params, [74]);
+          return [[{ id: 74, estado: 'picking' }]];
+        }
+        if (dispatchPackagingDraft && /FROM despacho_items di/u.test(sql)) return [[{
+          sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '2.0000', unidad: 'und', lote: 'QA-PT', ubicacion: 'B13',
+        }]];
+        if (dispatchPackagingDraft && /INSERT INTO despacho_embalaje_borradores/u.test(sql)) {
+          dispatchPackagingDraft = JSON.parse(params[3]);
+          return [{ affectedRows: 1 }];
+        }
         if (/FROM produccion_alistamiento_revisiones/u.test(sql)) return [pickReview && pickReview.userId === params[0]
           ? [{ order_id: pickReview.orderId, huella: pickReview.hash,
             choice_json: pickReview.choice }] : []];
@@ -137,6 +152,34 @@ async function invoke(action, text, params = {}, transportText = text, serialize
   await handler(req, res);
   return res;
 }
+
+test('el webhook conserva la corrección de embalaje de BBC y nunca la convierte en despacho', async () => {
+  const action = 'CONFIRMAR_DESPACHO_SIIGO';
+  const text = 'Para ese envío usé otro empaque: no usé cajas ni tapas.';
+  const params = { intencion_embalaje: { tipo: 'SIN_EMBALAJE', evidencia: 'no usé cajas ni tapas' } };
+  dispatchPackagingDraft = { type: 'SIIGO', referenceId: 74, boxes: [{ productId: 12, sku: '00042-CMCG', quantity: 1 }],
+    lidsQuantity: 1, boxesDeclared: true, lidsDeclared: true, pendingBoxQty: null,
+    reviewShown: true, reviewIncludesPicking: true, lines: [] };
+  writes.length = 0;
+  try {
+    const oldDraft = dispatchPackagingDraft;
+    const wrongAction = await invoke('CERRAR_ORDEN_PRODUCCION', text, params, text, true);
+    assert.equal(wrongAction.body.ok, false);
+    const forged = await invoke(action, text, params, 'Confirmo despacho ID 74', true);
+    assert.equal(forged.body.ok, false);
+    assert.equal(dispatchPackagingDraft, oldDraft);
+    const result = await invoke(action, text, params, text, true);
+    assert.equal(result.body.ok, true, result.body.message);
+    assert.equal(result.body.context.dispatch_packaging_intent.kind, 'SIN_EMBALAJE');
+    assert.equal(result.body.context.inventory_changed, false);
+    assert.match(result.body.mensaje, /PRODUCTO-QA[\s\S]*QA-PT/u);
+    assert.deepEqual(dispatchPackagingDraft.boxes, []);
+    assert.equal(dispatchPackagingDraft.lidsQuantity, 0);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex)|UPDATE (?:stock|lots|despachos)/u.test(entry.sql)));
+  } finally {
+    dispatchPackagingDraft = null;
+  }
+});
 
 test('el webhook quita solo la partida indicada y luego acepta una nueva declaración sin reposiciones', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
@@ -936,6 +979,37 @@ test('logs 23608 y 23610: descartar A8 invalida sus opciones aunque BBC envíe B
   }
 });
 
+test('log 23824: la duda sobre las tapas cambiadas invalida las opciones, no el conteo del terminado', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const phrase = 'Volví a mirar y no estoy seguro de cuántas tapas cambié. Todavía no anotes un número; voy a contarlas otra vez.';
+  const pending = { sku: '00001-TPBI', producto: 'TAPA TARRO CUADRADO BLANCO', unidad: 'und', cantidad: 2,
+    motivo: 'rosca deformada', lote: null, ubicacion: 'B12' };
+  closeDraft = JSON.stringify({ orderId: 113, conforming: 1, materials: [], materialPending: pending,
+    materialChoice: { target: 'pending', sku: pending.sku, producto: pending.producto,
+      cantidad: 2, unidad: 'und', ubicacion: 'B12', options: [{ lote: 'QA-TAPA', ubicacion: 'B12' }] } });
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    const res = await invoke(action, phrase, { avance_materiales: {
+      intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: 'tapas', evidencia: phrase,
+    } }, phrase, true);
+    assert.equal(res.body.ok, true, res.body.message);
+    assert.match(res.body.mensaje, /¿Cuántas und de TAPA[^?]+repusiste\?/u);
+    assert.doesNotMatch(res.body.mensaje, /producto terminado|elige lote|confirmo cierre/iu);
+    assert.equal(res.body.context.inventory_changed, false);
+    const draft = JSON.parse(closeDraft);
+    assert.equal(draft.conforming, 1);
+    assert.equal(draft.materialPending.cantidad, null);
+    assert.equal(draft.materialPending.lote, null);
+    assert.equal(draft.materialPending.quantityNeedsVerification, true);
+    assert.equal(draft.materialChoice, null);
+    assert.ok(!writes.some(entry => /INSERT INTO (?:stock|lots|kardex|mermas)|UPDATE (?:stock|lots|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('log 23614: una cantidad de tapas dudosa no queda disponible para elegir lote o cerrar', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const phrase = 'Me equivoqué con la cantidad de tapas que repuse. Todavía no sé cuántas fueron; voy a contarlas y te aviso.';
@@ -1304,6 +1378,15 @@ test('el webhook toma la intención estructurada de BBC solo con rol, texto y re
     assert.equal(summary.body.context.picking_intent.kind, 'clarify');
     assert.equal(summary.body.context.picking_intent.resolved_kind, 'review');
     lastWorkflowAction = action;
+    for (const question of ['¿Qué tengo que recoger?', 'Pásame lo que toca sacar del rack']) {
+      const review = await invoke(action, question,
+        { intencion_alistamiento: { tipo: 'VER_RESUMEN', evidencia: question } });
+      assert.equal(review.body.ok, true, review.body.mensaje);
+      assert.match(review.body.mensaje, /alistamiento de OP ID 121/u);
+      assert.match(review.body.mensaje, /Materiales reservados/u);
+      assert.deepEqual(review.body.context.picking_intent, { source: 'BBC_STRUCTURED', kind: 'review' });
+      assert.equal(review.body.context.inventory_changed, false);
+    }
     const askMaterial = '¿De dónde saco eso entonces?';
     const clarification = await invoke(action, askMaterial,
       { intencion_alistamiento: { tipo: 'ACLARAR', evidencia: askMaterial } });
@@ -1440,6 +1523,15 @@ test('una consulta de reparto con el JSON de borrador equivocado conserva la OP,
     assert.match(preview.body.mensaje, /2 und \| A8 \| lote L-TAPA-3/u);
     assert.match(preview.body.mensaje, /\*OP 121\*/u);
     assert.doesNotMatch(preview.body.mensaje, /Elige el borrador|Confirmo materiales|L-TAPA-1/u);
+    const indirect = 'De la partida 3 solo encontré una tapa en A8. ¿Puedo completar con otra del mismo modelo si la encuentro en otro rack?';
+    for (const question of [text, indirect]) {
+      const structured = await invoke(action, question,
+        { intencion_alistamiento: { tipo: 'CONSULTAR_REPARTO', evidencia: question, partida: 3 } }, question, true);
+      assert.equal(structured.body.ok, true, structured.body.mensaje);
+      assert.deepEqual(structured.body.context.picking_intent, { source: 'BBC_STRUCTURED', kind: 'split-inquiry' });
+      assert.match(structured.body.mensaje, /partida 3[\s\S]*2 und \| A8 \| lote L-TAPA-3/u);
+      assert.equal(structured.body.context.inventory_changed, false);
+    }
     const narrative = '¿Podemos dividir la partida 3?';
     assert.equal((await invoke('MODO_CHARLA', narrative)).body.context.picking_intent.kind, 'split-inquiry');
     lastWorkflowAction = 'AVANZAR_RECEPCION_GUIADA_OC';

@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto');
 const { explicitReferences, referenceKey } = require('./production-order-reference');
 const { recentOrderContext } = require('./production-waste-guide');
-const { resolveProductReference } = require('./product-references');
+const { ambiguousProductError, resolveProductReference } = require('./product-references');
 const { groundedCloseCorrection } = require('./production-close-correction');
 const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields } = require('./builderbot-draft-input');
 
@@ -10,6 +10,8 @@ const NUMBER_WORDS = Object.freeze({ cero: 0, ninguna: 0, ninguno: 0,
   seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12, trece: 13,
   catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17, dieciocho: 18, diecinueve: 19, veinte: 20, cien: 100 });
 const NUMBER = '(\\d+(?:[.,]\\d+)?|' + Object.keys(NUMBER_WORDS).join('|') + ')';
+// References include the usual spoken transcriptions, such as OPIB or OP y de.
+const SPOKEN_CLOSE_ORDER = /\b(?:o\s*p\s*(?:i\s*[dbv]?|y\s+de)?|orden(?:\s+de\s+produccion)?\s+(?:(?:id|numero)\s*)?)\s*#?\s*([1-9]\d*)\b/gu;
 
 function guideError(message, status = 409) {
   return Object.assign(new Error(message), { status });
@@ -37,12 +39,7 @@ function quantity(value) {
 
 function closeOrderReference(text, params = {}) {
   const standard = explicitReferences(text).map(referenceKey).filter(Boolean);
-  // Transcripciones de "OP ID": OPIV, OPIB, OPID, OPI y OP y de.
-  const normalized = normalize(text);
-  const fuzzy = [
-    ...normalized.matchAll(/\bop\s*(?:i\s*[dbv]?|y\s+de)?\s*#?\s*([1-9]\d*)\b/gu),
-    ...normalized.matchAll(/\borden(?:\s+de\s+produccion)?\s+(?:id\s*)?([1-9]\d*)\b/gu),
-  ].map(match => Number(match[1]));
+  const fuzzy = [...normalize(text).matchAll(SPOKEN_CLOSE_ORDER)].map(match => Number(match[1]));
   const unique = [...new Set([...standard, ...fuzzy])];
   if (unique.length > 1) throw guideError('El mensaje menciona más de una OP. Indica solo un OP ID; no se cerró nada.');
   const spoken = unique[0] || null;
@@ -400,7 +397,8 @@ async function availableReplacementLots(db, material, line, location = null) {
 async function startLotChoice(db, draft, order, target, index = null, requestedLocation = undefined,
   { sameLocationOnly = false, alternativesOnly = sameLocationOnly } = {}) {
   const line = target === 'pending' ? draft.materialPending : draft.materials[index];
-  if (!line?.sku || line.cantidad == null || (target === 'pending' && line.discardedOrigin)) return;
+  if (!line?.sku || line.cantidad == null || line.quantityNeedsVerification
+    || (target === 'pending' && line.discardedOrigin)) return;
   const materials = await orderMaterials(db, order.id);
   const material = materials.find(item => item.sku === line.sku);
   if (!material) throw guideError(`${line.sku} no pertenece a OP ID ${order.id}`);
@@ -587,7 +585,7 @@ function groundedSpokenLocation(evidence, value, { lookup = false } = {}) {
   if (!/^[a-z][1-9]\d*$/u.test(code)) return null;
   const text = normalize(evidence);
   const spokenRack = `([a-z])\\s+(${SPOKEN_RACK_NUMBER})(?![a-z0-9_-])`;
-  const prepositions = lookup ? 'de|desde|en' : 'de|desde';
+  const prepositions = lookup ? 'de|desde|en' : 'de|del|desde';
   const origin = new RegExp(`\\b(?:${prepositions})\\s+(?:la\\s+)?(?:ubicacion\\s+)?${spokenRack}`, 'gu');
   const origins = [...text.matchAll(origin)];
   const matches = ([, letter, word]) => letter + NUMBER_WORDS[word] === code;
@@ -649,6 +647,27 @@ async function orderMaterials(db, orderId) {
       WHERE pm.orden_produccion_id = ? ORDER BY pm.id`, [orderId]
   );
   return rows;
+}
+
+async function resolveReplacementMaterial(db, term, materials, { allowScopedApproximate = false } = {}) {
+  const productIds = materials.map(row => row.producto_id);
+  if (/^(?:tapa gris|tapas grises)$/u.test(normalize(term))) {
+    // Match both descriptors in the OP materials, without ranking or guessing a presentation.
+    const candidates = new Map();
+    for (const row of materials) {
+      const name = normalize(row.nombre);
+      if (/^tapas?\b/u.test(name) && /\bgris(?:es)?\b/u.test(name)) {
+        candidates.set(Number(row.producto_id), { id: row.producto_id, siigo_code: row.sku, nombre: row.nombre });
+      }
+    }
+    const matches = [...candidates.values()];
+    if (matches.length > 1) throw ambiguousProductError(term, matches);
+    if (!matches.length) {
+      throw Object.assign(guideError(`Producto "${term}" no encontrado`, 404), { code: 'PRODUCT_REFERENCE_NOT_FOUND' });
+    }
+    return resolveProductReference(db, matches[0].siigo_code, { productIds: [matches[0].id] });
+  }
+  return resolveProductReference(db, term, { productIds, allowContextualPartial: true, allowScopedApproximate });
 }
 
 async function validateReplacementLot(db, material, line) {
@@ -1148,9 +1167,8 @@ async function stageReportedMaterials(db, draft, order, incoming, materials, cha
     if (reason && /^(?:merma|perdida|pérdida|reposicion|reposición|material)$/iu.test(reason)) {
       throw guideError('Indica la causa concreta del material repuesto, por ejemplo ruptura, derrame o defecto.');
     }
-    const product = productTerm ? await resolveProductReference(db, productTerm, {
-      productIds: materials.map(row => row.producto_id),
-      allowContextualPartial: true, allowScopedApproximate: true,
+    const product = productTerm ? await resolveReplacementMaterial(db, productTerm, materials, {
+      allowScopedApproximate: true,
     }).catch(error => {
       if (error.code !== 'PRODUCT_REFERENCE_NOT_FOUND') throw error;
       const names = materials.map(row => `${row.nombre} (${row.sku})`).join(', ');
@@ -1810,15 +1828,15 @@ async function correctPendingReplacementQuantity(db, draft, order, rawText, adva
     .filter(match => !/\bno[\s:,]+$/u.test(literal.slice(0, match.index)))
     .map(match => quantity(match[1])));
   const grams = ['g', 'gr', 'gramo', 'gramos'].includes(normalize(pending.unidad));
+  const countText = pending.quantityNeedsVerification ? normalize(rawText).replace(SPOKEN_CLOSE_ORDER, '') : null;
   if (stated.size !== 1 || !stated.has(data.cantidad) || data.cantidad > 999999999
-    || (!grams && !Number.isSafeInteger(data.cantidad))) {
+    || (!grams && !Number.isSafeInteger(data.cantidad))
+    || (countText !== null && !groundedCorrectionQuantity(countText, evidence, data.cantidad, pending))) {
     throw guideError(`¿Cuál es la nueva cantidad de la reposición en ${pending.unidad || 'und'}? No cambié el borrador.`);
   }
 
   const materials = await orderMaterials(db, order.id);
-  const product = await resolveProductReference(db, data.producto, {
-    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
-  });
+  const product = await resolveReplacementMaterial(db, data.producto, materials);
   if (product.siigo_code !== pending.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
   if ([...(draft.materials || []), ...(draft.materialQueue || [])].some(item => item.sku === pending.sku)) {
     throw guideError('Hay más de una reposición de ese insumo. Indica cuál quieres corregir; no cambié el borrador.');
@@ -2015,9 +2033,7 @@ async function holdPendingReplacementQuantity(db, draft, order, rawText, advance
   }
   const { producto } = structuredMaterialData(rawText, advance, evidence);
   const materials = await orderMaterials(db, order.id);
-  const product = await resolveProductReference(db, producto, {
-    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
-  });
+  const product = await resolveReplacementMaterial(db, producto, materials);
   if (product.siigo_code !== pending.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
   if ([...(draft.materials || []), ...(draft.materialQueue || [])].some(item => item.sku === pending.sku)) {
     throw guideError('Hay más de una reposición de ese insumo. Indica cuál quieres corregir; no cambié el borrador.');
@@ -2188,7 +2204,7 @@ async function structuredCloseMaterialIntent(input) {
     const registeredQuantity = correctsRegistered || (correctsPending && !draft.materialPending
       && draft.materials?.length > 0 && !(report && Object.hasOwn(report, 'terminado')) && !mixed && !input.recoveredEnvelope);
     if (draft.materialPending?.quantityNeedsVerification
-      && (reportsDamage || reportsReplacement || reportsNone || searchesLots || decidesReplacement)) {
+      && (reportsDamage || reportsReplacement || reportsNone || searchesLots || decidesReplacement || selectsLot)) {
       throw guideError('Primero indícame cuántas unidades repusiste después de comprobar la cantidad. No seleccioné lote.');
     }
     if (draft.materialPending?.discardedOrigin && (reportsDamage || reportsReplacement || reportsNone)) {

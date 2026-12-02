@@ -79,3 +79,10 @@ test('WMS classifier prompt keeps replenishment replies separate from draft edit
   assert.match(contract, /"intencion":"CANTIDAD_REPOSICION_POR_VERIFICAR","producto":"tapas","evidencia":/u);
   assert.match(contract, /«Sí, las repuse, pero no recuerdo el lote»[^\n]*"intencion":"DECIDIR_REPOSICION","confirmacion_reposicion":true/u);
 });
+
+test('WMS classifier prioritizes a new replenishment and an uncertain material count', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const priority = prompt.split('## Variables de BuilderBot')[0];
+  assert.match(priority, /nuevo reporte de una búsqueda de lote[^\n]*REGISTRAR_REPOSICION[^\n]*aun si pide ayuda para cotejar el lote/u);
+  assert.match(priority, /cantidad de insumo por verificar[^\n]*CANTIDAD_REPOSICION_POR_VERIFICAR[^\n]*no uses `conteo_conformes`/u);
+});

@@ -4,7 +4,10 @@ Registro corto del avance trabajado con Claude. Se lee al empezar cada sesión y
 actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado vive en
 `docs/PROJECT_CHANGELOG.md` y `docs/bitacora-pruebas-manuales-2026-09.md`.
 
-## Estado actual (2026-12-01)
+## Estado actual (2026-12-02)
+
+- El bot de pruebas tiene en Entrada y Voz la intención de solo lectura para consultar el
+  alistamiento sin repetir el OP ID. No cambió el código del servidor ni el ruteo interno.
 
 - Despachos por WhatsApp: los casos QA con y sin embalaje están validados. El consumo usa
   los tipos existentes de Kardex y una referencia propia por despacho o remisión, sin migración.
@@ -86,6 +89,27 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
 
 ## Registro (más reciente primero)
 
+### 2026-12-02
+
+- OP 121: «¿Qué tengo que recoger?» se clasificó como charla pese a una revisión activa
+  (log `23802`); las siete reservas quedaron intactas. La consulta con ID se había
+  clasificado como estado de producción (log `23796`).
+- Se ajustaron los prompts de Entrada y Voz en el bot de pruebas para enviar `VER_RESUMEN`
+  al WMS, conservando el mensaje original. Se verificó por lectura que los prompts quedaron
+  guardados sin cambiar modelos ni reglas. Pasaron 98 pruebas locales. Por WhatsApp,
+  la misma pregunta sin ID retomó la OP 121 vía `BBC_STRUCTURED` / `review` (log `23804`),
+  con siete reservas intactas, sin inicio ni consumo.
+- Ensayo local de embalaje con base simulada, sin WhatsApp ni inventario: una corrección por
+  sustitución conservó ambas cajas cuando el mensaje nombró las dos con cantidades; una
+  discrepancia de lote y ubicación repitió la partida anterior y permitió seguir al paso de
+  confirmación. «No usé cajas ni tapas» borró las cajas pero conservó una tapa; `0 cajas y 0
+  tapas` sí dejó ambas cantidades en cero. Pendientes de contrastar por WhatsApp con borradores QA.
+- Primer lote local en paralelo: alistamiento (descarte, selección por cantidad y consulta de
+  reparto), cierre (reportes nuevos, tapa gris inequívoca y cantidad por verificar) y embalaje
+  (reemplazo y ambos ceros). La suite final local pasó 930 pruebas. No se desplegó ni se cambió
+  BuilderBot en este lote. El cambio de lote físico de embalaje queda separado porque el bloqueo
+  debe respetarse también en el dashboard.
+
 ### 2026-12-01
 - WhatsApp pide las cajas y tapas realmente usadas, incluido cero, antes de la confirmación final.
 - El consumo confirmado registra SKU, lote, ubicación, cantidad y referencia de embalaje en la
@@ -121,6 +145,38 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
   para 3Q, con cantidad, unidad, lote y ubicación, y luego el embalaje declarado. Una sola
   confirmación para el resumen completo; los borradores previos muestran la revisión actualizada
   antes de poder confirmar. 909 pruebas locales y lectura del despacho 74 sin escribir en la base.
+- WhatsApp `DSP ID 74` (4:13:04 p. m. Bogotá, evento `23776`, versión `bbdd67c`): la consulta
+  mostró 2 CreaGums con lote y ubicación C13, después caja en D5 y tapa en D11, el aviso de
+  no confirmar si hay diferencias y una sola instrucción final. Sigue en picking; los saldos y
+  las reservas no cambiaron y no hubo consumos, movimientos ni Kardex de embalaje.
+- WhatsApp `DSP ID 74` (4:14:38 p. m. Bogotá, evento `23778`): una confirmación con negrita cerró
+  el despacho. SQL verificó 2 CreaGums de C13 (12 → 10, reserva en cero), una caja de D5
+  (28 → 27) y una tapa de D11 (1 → 0), con dos consumos, dos movimientos y dos asientos de Kardex
+  de embalaje vinculados al despacho. Borrador retirado al completar.
+- Reenvío del `DSP ID 74` (5:02:55 p. m. Bogotá, evento `23780`): la misma frase con negrita
+  informó que ya estaba confirmado. Saldos de producto/caja/tapa en 10/27/0 y sin cambios en
+  reservas, consumos, movimientos ni Kardex de producto o embalaje.
+- Remisión QA `DSP ID 3Q-19` (`REM-3Q-20261201-000019`, `MQ ID 18`), objetivo 2 Booster x60:
+  quedó en borrador con dos etiquetas A1, dos tarros A11, dos tapas de tarro A8 y dos liners A14,
+  todos de lotes QA/demo. Se agregaron lotes QA de etiquetas y tapas de tarro, y dos tapas máster
+  en D11, con ajuste de Kardex. No se envió nada a 3Q ni a Siigo.
+- WhatsApp `3Q-19`: el mensaje directo (5:09:11 p. m. Bogotá, `23782`) se clasificó como charla
+  y dijo que el ID no era válido sin consultar el flujo. «¿Qué despachos pendientes hay?»
+  (5:10:10 p. m., `23784`) mostró la remisión y las cuatro partidas. Queda pendiente abrir el
+  resumen con caja y tapa desde esa lista. Sin confirmación, descuentos ni movimientos de salida.
+- WhatsApp `3Q-19`, después de listar: la misma frase abrió el embalaje (5:11:10 p. m., `23786`).
+  «Usé una caja de CreaGums y una tapa» mostró el resumen combinado (5:11:33 p. m., `23788`):
+  cuatro partidas de dos unidades con lote/ubicación, una caja D5 y una tapa máster D11.
+  SQL: sigue en borrador, reservas y saldos intactos, sin consumos, movimientos ni Kardex de salida.
+- Corrección de embalaje `3Q-19` (5:20:52 p. m. Bogotá, `23790`): «Corrijo: no usé cajas de
+  CreaGums; usé una caja de Vinagre» reemplazó la caja D5 por una `00040-CMV` de C17 y conservó
+  la tapa de D11 y las cuatro partidas de insumos. Sin descuentos. La escucha de confirmación
+  venció sin recibir el mensaje; la remisión permanece en borrador.
+- Confirmación posterior de `3Q-19` (5:47:10 p. m. Bogotá, `23792`): `*confirmo despacho ID 3Q-19*`
+  cerró la remisión QA; la orden quedó `EN_3Q_PENDIENTE_OC`. Se descontaron 2 de cada uno de los
+  cuatro insumos, una caja de Vinagre (30 → 29) y una tapa máster (2 → 1). La caja CreaGums siguió
+  en 27. SQL: reservas de las cuatro partidas en cero, dos consumos de embalaje, seis movimientos
+  y seis asientos `ENVIO_MAQUILA_3Q`; el borrador quedó retirado.
 
 ### 2026-11-25
 - Pruebas WhatsApp (agente +57 317 3292904, tras reiniciar el bot en BBC: no respondía): selección natural

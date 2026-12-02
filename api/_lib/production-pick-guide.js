@@ -13,12 +13,59 @@ function normalize(text) {
     .toLowerCase().replace(/\s+/gu, ' ').trim();
 }
 
+const PICK_QUANTITIES = { un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
+  seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
+
+function structuredPickQuantity(rawText, evidence, value) {
+  const literal = typeof value === 'string' ? value.trim().normalize('NFC') : '';
+  const word = literal.toLowerCase();
+  const quantity = Object.hasOwn(PICK_QUANTITIES, word) ? PICK_QUANTITIES[word]
+    : /^\d+(?:[.,]\d+)?$/u.test(literal) ? Number(literal.replace(',', '.')) : NaN;
+  if (!Number.isFinite(quantity) || quantity <= 0) return null;
+  const token = new RegExp(`(?<![\\p{L}\\p{N}_.,+-])${literal.replace('.', '\\.')}(?![\\p{L}\\p{N}_+-]|[.,]\\d)`, 'gu');
+  const message = String(rawText || '').normalize('NFC');
+  const fragment = evidence.trim().normalize('NFC');
+  // Check token boundaries in the original message, not in a potentially clipped quote.
+  for (const { index } of message.matchAll(token)) {
+    const start = message.lastIndexOf(fragment, index);
+    if (start !== -1 && start + fragment.length >= index + literal.length) return quantity;
+  }
+  return null;
+}
+
+function mentionedPickParts(text) {
+  const number = `\\d+|${Object.keys(PICK_QUANTITIES).join('|')}`;
+  const tag = new RegExp(`\\bpartida\\s+#?\\s*(${number})(?![\\p{L}\\p{N}_-]|[.,]\\d)`, 'gu');
+  return [...new Set([...normalize(text).matchAll(tag)]
+    .map(match => PICK_QUANTITIES[match[1]] ?? Number(match[1])))];
+}
+
 function structuredPickIntent(params, rawText) {
   const message = 'Dime qué material buscas y si necesitas otra ubicación u otro lote. No cambié las reservas.';
   checkDraftFields(params, ['intencion_alistamiento'], message);
   const intent = params.intencion_alistamiento;
-  checkDraftFields(intent, ['tipo', 'producto', 'evidencia'], message);
+  const fields = ['tipo', 'evidencia'];
+  if (intent?.tipo === 'IDENTIFICAR_PARTIDA') fields.push('cantidad');
+  else if (intent?.tipo === 'CONSULTAR_REPARTO') fields.push('partida');
+  else if (intent?.tipo !== 'DESCARTAR_PROPUESTA') fields.push('producto');
+  checkDraftFields(intent, fields, message);
   assertDraftEvidence(rawText, intent.evidencia);
+  if (intent.tipo === 'DESCARTAR_PROPUESTA') return { kind: 'discard-proposal' };
+  if (intent.tipo === 'IDENTIFICAR_PARTIDA') {
+    if (!Object.hasOwn(intent, 'cantidad')) return { kind: 'identify-allocation' };
+    const quantity = structuredPickQuantity(rawText, intent.evidencia, intent.cantidad);
+    if (quantity === null) throw draftInputError('No pude comprobar la cantidad en tu mensaje. No cambié las reservas.');
+    return { kind: 'identify-allocation', quantity };
+  }
+  if (intent.tipo === 'CONSULTAR_REPARTO') {
+    if (!Object.hasOwn(intent, 'partida')) return { kind: 'split-inquiry' };
+    const [part, ...others] = mentionedPickParts(rawText);
+    if (!Number.isSafeInteger(intent.partida) || intent.partida < 1 || part !== intent.partida || others.length
+      || !mentionedPickParts(intent.evidencia).includes(intent.partida)) {
+      throw draftInputError('Indica una sola partida con el número del resumen. No cambié las reservas.');
+    }
+    return { kind: 'split-inquiry', part };
+  }
   if (!Object.hasOwn(intent, 'producto')) {
     if (intent.tipo === 'VER_RESUMEN') return { kind: 'review' };
     if (intent.tipo === 'ACLARAR_MATERIAL') return { kind: 'clarify-material' };
@@ -60,9 +107,6 @@ function incompletePickEdit(text) {
 function explicitPickChangeConfirmation(text) {
   return /^(?:si[, ]+)?confirmo\s+(?:el\s+cambio|la\s+correccion)[.!]?$/u.test(normalize(text));
 }
-
-const PICK_QUANTITIES = { un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
-  seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
 
 function pickAllocationReply(text) {
   const raw = normalize(text).replace(/[.!?]+$/u, '');
@@ -196,6 +240,11 @@ async function pendingPickReview(db, userId, { lock = false } = {}) {
       WHERE usuario_id = ? AND expira_en > NOW() LIMIT 1${lock ? ' FOR UPDATE' : ''}`, [userId]
   );
   return rows[0] ? { ...rows[0], choice: parsePendingChoice(rows[0].choice_json) } : null;
+}
+
+function reviewedPickChoice(review, orderId, fingerprint) {
+  return review?.choice && Number(review.order_id) === Number(orderId)
+    && review.huella === fingerprint && Number(review.choice.expiresAt) > Date.now() ? review.choice : null;
 }
 
 async function recentPickNotificationReference(db, from) {
@@ -687,6 +736,10 @@ async function applyAllocation(db, selected, desired) {
 async function previewPickSplit({ db, userId, rawText }) {
   const active = await pendingPickReview(db, userId);
   const explicitId = mentionedOrderId(rawText);
+  return previewReviewedPickSplit(db, active, explicitId, rawText);
+}
+
+async function previewReviewedPickSplit(db, active, explicitId, rawText, intent = null) {
   if (!active || (explicitId && explicitId !== Number(active.order_id))) {
     return { message: 'Revisa primero los materiales de la OP que quieres repartir. No cambié las reservas.' };
   }
@@ -698,11 +751,28 @@ async function previewPickSplit({ db, userId, rawText }) {
     return { message: 'La OP de tu revisión ya no está disponible para alistamiento. No cambié las reservas.' };
   }
   const rows = await loadAllocations(db, order.id);
-  if (active.huella !== allocationFingerprint(rows)) {
+  const fingerprint = allocationFingerprint(rows);
+  if (active.huella !== fingerprint) {
     return { message: `Las reservas cambiaron. Pide «Revisa materiales OP ID ${order.id}» antes de consultar el reparto.` };
   }
   try {
-    const selected = await selectedAllocation(db, rows, rawText);
+    let selected;
+    if (intent) {
+      const choice = reviewedPickChoice(active, order.id, fingerprint);
+      if (intent.part !== undefined) {
+        selected = rows[intent.part - 1];
+        if (!selected) throw pickError(`No existe la partida ${intent.part} de esta OP.`);
+      } else {
+        selected = rows.find(row => Number(row.id) === Number(choice?.allocationId))
+          || (rows.length === 1 ? rows[0] : null);
+        if (selected && mentionedPickParts(rawText).some(part => part !== rows.indexOf(selected) + 1)) selected = null;
+        if (!selected && choice?.kind === 'allocation') {
+          throw Object.assign(pickError('Indica una sola partida del resumen.'), { allocationIds: choice.allocationIds });
+        }
+      }
+    } else {
+      selected = await selectedAllocation(db, rows, rawText);
+    }
     if (!selected) throw pickError('Indica la partida en el resumen.');
     const part = rows.indexOf(selected) + 1;
     const qty = roundQty(selected.cantidad_reservada);
@@ -719,12 +789,16 @@ async function previewPickSplit({ db, userId, rawText }) {
 }
 
 async function advanceProductionPick({ db, userId, from, rawText, intent = null }) {
-  if (isPickSplitInquiry(rawText)) return previewPickSplit({ db, userId, rawText });
+  const discardProposal = intent?.kind === 'discard-proposal';
+  const identifyAllocation = intent?.kind === 'identify-allocation';
+  const structuredSplit = intent?.kind === 'split-inquiry';
+  const structuredFollowup = discardProposal || identifyAllocation || structuredSplit;
+  if (!structuredFollowup && isPickSplitInquiry(rawText)) return previewPickSplit({ db, userId, rawText });
   const explicitId = mentionedOrderId(rawText);
   const active = await pendingPickReview(db, userId);
   const confirmedChange = !intent && explicitPickChangeConfirmation(rawText);
   const materialReply = intent?.kind === 'material-reply';
-  const reviewRequested = intent?.kind === 'review' || isPlainPickReview(rawText);
+  const reviewRequested = intent?.kind === 'review' || (!structuredFollowup && isPlainPickReview(rawText));
   if (confirmedChange && !active?.choice) {
     return { message: 'No hay un cambio pendiente de confirmar. No cambié las reservas.' };
   }
@@ -736,6 +810,7 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
   if (!explicitId && active && notifiedId && Number(active.order_id) !== notifiedId) {
     return { message: `Hay un alistamiento revisado de OP ID ${active.order_id} y un aviso de OP ID ${notifiedId}. Indica cuál vas a corregir, por ejemplo «Revisa materiales OP ID ${notifiedId}». No se cambiaron reservas ni se inició producción.` };
   }
+  if (structuredSplit) return previewReviewedPickSplit(db, active, explicitId, rawText, intent);
   const orderId = explicitId || Number(active?.order_id) || notifiedId || null;
   if (!orderId) return { message: 'Indica la OP que vas a alistar, por ejemplo «Revisa materiales OP ID 110». No se inició producción.' };
   const confirmationRequested = !intent && explicitPickConfirmation(rawText);
@@ -760,22 +835,36 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
     const rows = await loadAllocations(db, order.id, true);
     if (!rows.length) throw pickError('La OP no tiene partidas reservadas; no se inició producción.');
     originalReview = { order, rows };
-    if (confirmedChange || materialReply) {
+    if (confirmedChange || materialReply || discardProposal || identifyAllocation) {
       const current = await pendingPickReview(db, userId, { lock: true });
-      // Do not apply a confirmation to a proposal replaced while waiting for the lock.
+      // Do not act on a proposal replaced while waiting for the lock.
       const expected = materialReply && intent.review ? intent.review : active;
       if (!current || Number(current.order_id) !== Number(expected.order_id)
         || current.huella !== expected.huella || JSON.stringify(current.choice) !== JSON.stringify(expected.choice)) {
         await db.commit();
-        return { message: materialReply
+        return { message: materialReply || identifyAllocation
           ? 'La selección cambió. Vuelve a indicar qué materiales buscas. No cambié las reservas.'
+          : discardProposal ? 'La propuesta cambió. No descarté la propuesta vigente ni cambié las reservas.'
           : 'La propuesta cambió. Revisa la alternativa vigente antes de confirmar. No cambié las reservas.' };
       }
     }
     const reviewedFingerprint = allocationFingerprint(rows);
-    const activeChoice = active?.choice && Number(active.order_id) === Number(order.id)
-      && active.huella === reviewedFingerprint
-      && Number(active.choice.expiresAt) > Date.now() ? active.choice : null;
+    const activeChoice = reviewedPickChoice(active, order.id, reviewedFingerprint);
+    if (discardProposal) {
+      if (activeChoice) {
+        await db.execute(`UPDATE produccion_alistamiento_revisiones
+          SET seleccion_pendiente = NULL, actualizado_en = NOW() WHERE usuario_id = ?`, [userId]);
+      }
+      await db.commit();
+      const note = activeChoice ? 'Descarté la propuesta. No cambié las reservas.'
+        : 'No hay una propuesta vigente que descartar. No cambié las reservas.';
+      return { message: pickFeedback(order, note), orderId: order.id };
+    }
+    if (identifyAllocation && (activeChoice?.kind !== 'allocation'
+      || !['location', 'lot'].includes(activeChoice.kindToOffer))) {
+      await db.commit();
+      return { message: 'No hay una aclaración de partida vigente. Revisa el alistamiento antes de indicar la cantidad. No cambié las reservas.' };
+    }
     if (confirmationRequested && active && !active.choice) {
       if (Number(active.order_id) !== Number(order.id)
         || active.huella !== reviewedFingerprint) {
@@ -789,11 +878,13 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
     let pendingChoice = null;
     let correction = null;
     let resolvedKind = intent?.kind;
-    const allocationReply = activeChoice?.kind === 'allocation' ? pickAllocationReply(rawText) : null;
+    const allocationReply = identifyAllocation
+      ? (intent.quantity === undefined ? null : { quantity: intent.quantity })
+      : activeChoice?.kind === 'allocation' ? pickAllocationReply(rawText) : null;
     const singleProposal = activeChoice?.kind === 'lot' && activeChoice.confirmOnly === true
       && activeChoice.options?.length === 1;
     const selectedOption = confirmedChange && singleProposal ? 1 : pickOptionNumber(rawText);
-    if (cancelsPickEdit(rawText)) {
+    if (!identifyAllocation && cancelsPickEdit(rawText)) {
       note = 'No cambié nada. Conservé las reservas del resumen. Si quieres corregir algo después, dime qué material.';
     } else if (reviewRequested) {
       pendingChoice = activeChoice;
@@ -816,7 +907,7 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
           note = error.message;
         }
       }
-    } else if (activeChoice?.kind === 'allocation' && (allocationReply || (!intent && !isPickCorrection(rawText)))) {
+    } else if (activeChoice?.kind === 'allocation' && (identifyAllocation || allocationReply || (!intent && !isPickCorrection(rawText)))) {
       const selected = allocationReply ? await resolveClarifiedAllocation(db, rows, activeChoice, allocationReply) : null;
       if (selected) {
         resolvedKind = 'allocation-followup';
@@ -824,9 +915,13 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
         note = choicePrompt(pendingChoice, rows);
       } else {
         pendingChoice = activeChoice;
-        const lead = selectedOption !== null ? 'Todavía no hay una selección de lotes o ubicaciones.'
+        const lead = !identifyAllocation && selectedOption !== null ? 'Todavía no hay una selección de lotes o ubicaciones.'
           : 'Falta identificar una sola partida.';
         note = `${lead}\n\n${choicePrompt(pendingChoice, rows)}`;
+        if (identifyAllocation) {
+          await db.commit();
+          return { message: pickFeedback(order, note), orderId: order.id };
+        }
       }
     } else if (intent) {
       if (['clarify', 'clarify-material', 'legacy-clarify-material'].includes(intent.kind)) {
@@ -944,7 +1039,7 @@ async function advanceProductionPick({ db, userId, from, rawText, intent = null 
       : pickFeedback(order, note, pendingChoice?.kind === 'material'), orderId: order.id, resolvedKind };
   } catch (error) {
     await db.rollback().catch(() => {});
-    if (error.status === 409 && (isPickCorrection(rawText) || isPickDialogueReply(rawText) || pickOptionNumber(rawText) !== null)
+    if (error.status === 409 && (identifyAllocation || isPickCorrection(rawText) || isPickDialogueReply(rawText) || pickOptionNumber(rawText) !== null)
       && originalReview) {
       const { order, rows } = originalReview;
       const context = error.allocationIds

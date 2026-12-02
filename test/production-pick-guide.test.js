@@ -6,11 +6,12 @@ const {
 } = require('../api/_lib/production-pick-guide');
 
 function fakeDb({ a9Quantity = 10, a10Quantity = 12, extraA10Lot = false, extraA11Lot = false,
-  extraTarroPart = false, withEtiqueta = false, notices = [] } = {}) {
+  extraTarroPart = false, withEtiqueta = false, secondTapaQuantity = null, notices = [] } = {}) {
   let snapshot = null;
   let review = null;
   let cancelBeforeReviewLock = false;
   let nextId = withEtiqueta ? 4 : 3;
+  const queries = [];
   let allocations = [
     { id: 1, produccion_material_id: 10, stock_id: 11, lote: 'R5-260923-TRP',
       ubicacion_id: 1, cantidad_reservada: 7, producto_id: 6, unidad: 'und',
@@ -48,7 +49,16 @@ function fakeDb({ a9Quantity = 10, a10Quantity = 12, extraA10Lot = false, extraA
         cantidad: 10, reservada: 0, productId: 17, status: 'DISPONIBLE' }],
     ] : []),
   ]);
+  if (secondTapaQuantity !== null) {
+    allocations[1].cantidad_reservada = stocks.get(21).reservada = 1;
+    allocations.push({ ...allocations[1], id: ++nextId, stock_id: 22, lote: 'R6-260925-TPBI',
+      cantidad_reservada: secondTapaQuantity });
+    stocks.set(22, { ...stocks.get(21), id: 22, lote: 'R6-260925-TPBI', reservada: secondTapaQuantity });
+    stocks.set(23, { ...stocks.get(21), id: 23, lote: 'R7-260927-TPBI', reservada: 0 });
+  }
   const db = {
+    queries,
+    orderState: { estado: 'APROBADA', fase: 'F0' },
     get review() { return review; },
     cancelOnNextReviewLock() { cancelBeforeReviewLock = true; },
     get allocations() { return allocations; },
@@ -67,6 +77,7 @@ function fakeDb({ a9Quantity = 10, a10Quantity = 12, extraA10Lot = false, extraA
       snapshot = null;
     },
     async execute(sql, params = []) {
+      queries.push(sql);
       if (sql.includes('FROM produccion_alistamiento_revisiones')) {
         if (cancelBeforeReviewLock && sql.includes('FOR UPDATE')) {
           cancelBeforeReviewLock = false;
@@ -80,7 +91,7 @@ function fakeDb({ a9Quantity = 10, a10Quantity = 12, extraA10Lot = false, extraA
       if (sql.includes('FROM ordenes_produccion op JOIN productos p')
         || sql.includes('FROM ordenes_produccion WHERE id = ?')) return [[{
         id: params[0], codigo_orden: `OP-20260930-${String(params[0]).padStart(6, '0')}`,
-        estado: 'APROBADA', fase: 'F0', producto_sku: '00102-PTASH60',
+        ...db.orderState, producto_sku: '00102-PTASH60',
         producto_nombre: 'ASHWAGANDHA X 60',
       }]];
       if (sql.includes('FROM produccion_material_lotes pml')) return [allocations
@@ -132,11 +143,25 @@ function fakeDb({ a9Quantity = 10, a10Quantity = 12, extraA10Lot = false, extraA
         review = { orderId: params[1], hash: params[2], choice: params[3] };
         return [{ affectedRows: 1 }];
       }
+      if (sql.includes('UPDATE produccion_alistamiento_revisiones')) {
+        review = { ...review, choice: null };
+        return [{ affectedRows: 1 }];
+      }
       if (sql.includes('INSERT INTO system_logs')) return [{ insertId: 1, affectedRows: 1 }];
       throw new Error(`Unexpected SQL: ${sql}`);
     },
   };
   return db;
+}
+
+function sendStructuredPick(db, rawText, tipo, fields = {}) {
+  const intent = structuredPickIntent({ intencion_alistamiento: { tipo, evidencia: rawText, ...fields } }, rawText);
+  return advanceProductionPick({ db, userId: 7, rawText, intent });
+}
+
+async function openTapaChoices(db) {
+  await advanceProductionPick({ db, userId: 7, rawText: 'Revisa materiales OP ID 121' });
+  return sendStructuredPick(db, 'Las tapas no coinciden con el resumen.', 'OTRO_LOTE', { producto: 'tapas' });
 }
 
 test('una orden de confirmar primero muestra las partidas; solo una frase explícita confirma después', async () => {
@@ -393,6 +418,143 @@ test('la intención de BBC requiere evidencia literal y no admite campos que cam
     assert.throws(() => structuredPickIntent({ intencion_alistamiento: value }, evidence), { status: 409 });
   }
   assert.throws(() => structuredPickIntent({ intencion_alistamiento: valid, id_orden: 999 }, evidence), { status: 409 });
+});
+
+test('A03/A05/A06 validan campos y referencias literales sin confundir números de ubicación o de OP', () => {
+  const parse = (raw, tipo, fields = {}) => structuredPickIntent({
+    intencion_alistamiento: { tipo, evidencia: raw, ...fields },
+  }, raw);
+  assert.deepEqual(parse('Dejemos las reservas como estaban.', 'DESCARTAR_PROPUESTA'), { kind: 'discard-proposal' });
+  assert.deepEqual(parse('Las del grupo grande.', 'IDENTIFICAR_PARTIDA'), { kind: 'identify-allocation' });
+  assert.deepEqual(parse('Mi grupo suma 2,5.', 'IDENTIFICAR_PARTIDA', { cantidad: '2,5' }),
+    { kind: 'identify-allocation', quantity: 2.5 });
+  for (const raw of ['partida 3', 'partida tres', 'partida #3 de la OP 121, en A8']) {
+    assert.deepEqual(parse(raw, 'CONSULTAR_REPARTO', { partida: 3 }), { kind: 'split-inquiry', part: 3 });
+  }
+  for (const [raw, tipo, fields] of [
+    ['Descarta eso', 'DESCARTAR_PROPUESTA', { evidencia: 'No quiero cambiar nada' }],
+    ['Descarta eso', 'DESCARTAR_PROPUESTA', { producto: 'tapas' }],
+    ['Son dos', 'IDENTIFICAR_PARTIDA', { cantidad: 2 }],
+    ['Son dos', 'IDENTIFICAR_PARTIDA', { cantidad: 'tres' }],
+    ['Son 12', 'IDENTIFICAR_PARTIDA', { evidencia: '2', cantidad: '2' }],
+    ['Son 12 y 2', 'IDENTIFICAR_PARTIDA', { evidencia: 'Son 12', cantidad: '2' }],
+    ['Son 2,5', 'IDENTIFICAR_PARTIDA', { evidencia: 'Son 2', cantidad: '2' }],
+    ['Estoy en A2', 'IDENTIFICAR_PARTIDA', { cantidad: '2' }],
+    ['Sale de A3', 'CONSULTAR_REPARTO', { partida: 3 }],
+    ['OP ID 3', 'CONSULTAR_REPARTO', { partida: 3 }],
+    ['partida treinta', 'CONSULTAR_REPARTO', { evidencia: 'partida tres', partida: 3 }],
+    ['partida 30', 'CONSULTAR_REPARTO', { evidencia: 'partida 3', partida: 3 }],
+    ['partida tres o partida 2', 'CONSULTAR_REPARTO', { evidencia: 'partida tres', partida: 3 }],
+    ['partida 3', 'CONSULTAR_REPARTO', { partida: '3' }],
+  ]) {
+    assert.throws(() => parse(raw, tipo, fields), { status: 409 }, `${tipo}: ${raw}`);
+  }
+});
+
+test('A03 descarta la propuesta de etiquetas, sin buscar otro lote ni habilitar una elección anterior', async () => {
+  const db = fakeDb({ withEtiqueta: true });
+  await advanceProductionPick({ db, userId: 7, rawText: 'Revisa materiales OP ID 121' });
+  await sendStructuredPick(db, 'El lote de las etiquetas no corresponde.', 'OTRO_LOTE', { producto: 'etiquetas' });
+  assert.equal(JSON.parse(db.review.choice).location, 'A1');
+  const before = structuredClone({ allocations: db.allocations, stocks: db.stocks, review: db.review });
+  const mark = db.queries.length;
+  const result = await sendStructuredPick(db,
+    'Revisé el rack A1 y prefiero no usar ninguno de esos lotes de etiquetas. Dejemos las reservas como estaban',
+    'DESCARTAR_PROPUESTA');
+  assert.match(result.message, /^Descarté la propuesta/u);
+  assert.equal(result.confirm, undefined);
+  assert.deepEqual(db.review, { ...before.review, choice: null });
+  assert.ok(!db.queries.slice(mark).some(sql => /FROM stock|^(?:INSERT|DELETE)\b/u.test(sql)));
+  assert.match((await advanceProductionPick({ db, userId: 7, rawText: '1' })).message, /No hay una selección vigente/u);
+  assert.deepEqual(db.allocations, before.allocations);
+  assert.deepEqual(db.stocks, before.stocks);
+});
+
+test('A05 identifica solo entre las tapas preguntadas y ofrece lotes sin cambiar reservas', async () => {
+  const db = fakeDb({ secondTapaQuantity: 2 });
+  db.allocations[0].cantidad_reservada = db.stocks.get(11).reservada = 2;
+  const before = structuredClone({ allocations: db.allocations, stocks: db.stocks });
+  const clarification = await openTapaChoices(db);
+  assert.match(clarification.message, /tiene 2 partidas \(2, 3\)/u);
+  const offer = await sendStructuredPick(db, 'Las que me toca sacar juntas: son dos', 'IDENTIFICAR_PARTIDA', { cantidad: 'dos' });
+  assert.equal(offer.resolvedKind, 'allocation-followup');
+  assert.equal(offer.confirm, undefined);
+  assert.match(offer.message, /Partida 3: TAPA/u);
+  const pending = JSON.parse(db.review.choice);
+  assert.equal(pending.kind, 'lot');
+  assert.equal(pending.allocationId, db.allocations[2].id);
+  assert.ok(pending.options.some(option => option.stockId === 23));
+  assert.deepEqual(db.allocations, before.allocations);
+  assert.deepEqual(db.stocks, before.stocks);
+});
+
+test('A05 conserva la aclaración si no hay cantidad, no coincide o no distingue', async () => {
+  const db = fakeDb({ secondTapaQuantity: 1 });
+  await openTapaChoices(db);
+  const review = db.review;
+  const mark = db.queries.length;
+  for (const [raw, fields] of [['Las juntas', {}], ['Son dos', { cantidad: 'dos' }], ['Es una', { cantidad: 'una' }]]) {
+    const result = await sendStructuredPick(db, raw, 'IDENTIFICAR_PARTIDA', fields);
+    assert.match(result.message, /Falta identificar una sola partida/u);
+    assert.equal(result.confirm, undefined);
+  }
+  assert.equal(db.review, review);
+  assert.ok(db.queries.slice(mark).every(sql => sql.startsWith('SELECT') && !sql.includes('FROM stock')));
+});
+
+test('A03 y A05 no actúan si la selección se canceló mientras esperaban el bloqueo', async () => {
+  for (const tipo of ['DESCARTAR_PROPUESTA', 'IDENTIFICAR_PARTIDA']) {
+    const db = fakeDb({ secondTapaQuantity: 2 });
+    await openTapaChoices(db);
+    db.cancelOnNextReviewLock();
+    const mark = db.queries.length;
+    const result = await sendStructuredPick(db, 'Son dos', tipo, tipo === 'IDENTIFICAR_PARTIDA' ? { cantidad: 'dos' } : {});
+    assert.match(result.message, /cambió/u);
+    assert.equal(db.review.choice, null);
+    assert.ok(db.queries.slice(mark).every(sql => sql.startsWith('SELECT') && !sql.includes('FROM stock')));
+  }
+});
+
+test('A06 explica la partida consultada por referencia oral o por propuesta, sin escribir ni inferir saldos', async () => {
+  const db = fakeDb({ secondTapaQuantity: 2 });
+  await openTapaChoices(db);
+  const blocked = await sendStructuredPick(db, '¿Y si saco lo que falta de otro rack?', 'CONSULTAR_REPARTO');
+  assert.match(blocked.message, /Qué partida quieres repartir/u);
+  assert.match(blocked.message, /Partida 3: TAPA/u);
+  await sendStructuredPick(db, 'Son dos las que van juntas', 'IDENTIFICAR_PARTIDA', { cantidad: 'dos' });
+  const review = db.review;
+  const mark = db.queries.length;
+  for (const [raw, fields] of [
+    ['De la partida tres solo encontré una tapa en A8. ¿Puedo completar con otra del mismo modelo si la encuentro en otro rack?', { partida: 3 }],
+    ['¿Puedo sacar una en A8 y completar con lo que encuentre en otro rack?', {}],
+  ]) {
+    const result = await sendStructuredPick(db, raw, 'CONSULTAR_REPARTO', fields);
+    assert.match(result.message, /^Sí, puedes repartir la partida 3/u);
+    assert.match(result.message, /Las partes deben sumar 2 und/u);
+    assert.match(result.message, /verifica de qué ubicación y lote/u);
+    assert.match(result.message, /no cambió las reservas ni inició producción/u);
+    assert.equal(result.confirm, undefined);
+  }
+  assert.equal(db.review, review);
+  assert.ok(db.queries.slice(mark).every(sql => sql.startsWith('SELECT') && !sql.includes('FROM stock')));
+});
+
+test('A03/A05/A06 exigen que la revisión, la partida y la fase sigan vigentes', async () => {
+  const db = fakeDb({ secondTapaQuantity: 2 });
+  await openTapaChoices(db);
+  const outOfRange = await sendStructuredPick(db, '¿Completo la partida 9 en otro rack?', 'CONSULTAR_REPARTO', { partida: 9 });
+  assert.match(outOfRange.message, /No existe la partida 9/u);
+  const otherOrder = await sendStructuredPick(db, '¿Completo la partida 3 de OP ID 122?', 'CONSULTAR_REPARTO', { partida: 3 });
+  assert.match(otherOrder.message, /^Revisa primero/u);
+  db.review.choice = JSON.stringify({ ...JSON.parse(db.review.choice), expiresAt: 0 });
+  const mark = db.queries.length;
+  assert.match((await sendStructuredPick(db, 'Guarda solo las reservas previas', 'DESCARTAR_PROPUESTA')).message, /No hay una propuesta vigente/u);
+  assert.match((await sendStructuredPick(db, 'Son dos', 'IDENTIFICAR_PARTIDA', { cantidad: 'dos' })).message, /No hay una aclaración/u);
+  db.allocations[2].cantidad_reservada = 3;
+  assert.match((await sendStructuredPick(db, '¿Completo la partida 3 por otro origen?', 'CONSULTAR_REPARTO', { partida: 3 })).message, /^Las reservas cambiaron/u);
+  db.orderState = { estado: 'EN_PROCESO', fase: 'F1' };
+  assert.match((await sendStructuredPick(db, '¿Completo la partida 3 por otro origen?', 'CONSULTAR_REPARTO', { partida: 3 })).message, /ya no está disponible para alistamiento/u);
+  assert.ok(db.queries.slice(mark).every(sql => sql.startsWith('SELECT') && !sql.includes('FROM stock')));
 });
 
 test('la intención de BBC busca alternativas sin depender de una frase reconocida ni aplicar cambios', async () => {

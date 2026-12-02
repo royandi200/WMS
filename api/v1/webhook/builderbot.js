@@ -1625,12 +1625,14 @@ module.exports = async (req, res) => {
     : info['@ction'] || info.action || rawBody['@ction'] || rawBody.action || 'UNKNOWN';
   let params     = info.params || {};
   const hasStructuredPickIntent = Object.hasOwn(params, 'intencion_alistamiento');
+  const hasStructuredPackagingIntent = Object.hasOwn(params, 'intencion_embalaje');
   const priority = info.priority || 'baja';
   const rawText  = getUserText(rawBody, info);
   const contractUserText = getContractUserText(rawBody, info);
   const responseContext = {};
 
-  if (!hasStructuredPickIntent && (action === 'UNKNOWN' || action === 'accion_correspondiente') && rawText) {
+  if (!hasStructuredPickIntent && !hasStructuredPackagingIntent
+    && (action === 'UNKNOWN' || action === 'accion_correspondiente') && rawText) {
     action = 'MODO_CHARLA';
     params = {
       ...params,
@@ -1644,7 +1646,7 @@ module.exports = async (req, res) => {
   // Si BuilderBot no pudo extraer una acción estructurada (UNKNOWN o
   // MODO_CHARLA), intentamos detectar aprobación/rechazo en el texto
   // libre del mensaje original antes de entrar al switch.
-  if (!hasStructuredPickIntent && (action === 'UNKNOWN' || action === 'MODO_CHARLA')) {
+  if (!hasStructuredPickIntent && !hasStructuredPackagingIntent && (action === 'UNKNOWN' || action === 'MODO_CHARLA')) {
     const detectado = parsearAprobacionNatural(rawText);
     if (detectado) {
       console.log(`[webhook] 🔄 Redirigiendo "${action}" → "${detectado.action}" por lenguaje natural`);
@@ -1729,6 +1731,30 @@ module.exports = async (req, res) => {
       const body = { ok: false, message: msg, mensaje: msg, error: 'INVALID_CLOSE_ENVELOPE',
         context: { inventory_changed: false } };
       await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+      return await finalizeHandledResponse(body);
+    }
+
+    if (hasStructuredPackagingIntent) {
+      if (action !== 'CONFIRMAR_DESPACHO_SIIGO') {
+        throw draftInputError('Revisa el despacho que quieres corregir. No se modificó inventario.');
+      }
+      if (!hasCapability(userRoles, CAPABILITIES.DISPATCH_CONFIRM)) {
+        const msg = 'No tienes permiso para editar el embalaje del despacho.';
+        const body = { ok: false, message: msg, mensaje: msg, error: 'RBAC_DENIED' };
+        await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'REJECTED' });
+        return await finalizeHandledResponse(body);
+      }
+      const dispatchText = currentUserText(rawBody, {}, { allowParams: false }).trim();
+      if (!dispatchText || dispatchText !== currentText(rawBody, info).trim()) {
+        throw draftInputError('No pude comprobar el mensaje original del embalaje. No se modificó inventario.');
+      }
+      const result = await advanceDispatchPackaging({ db, userId: user.id, rawText: dispatchText, params });
+      if (!result.message || result.packaging) {
+        throw draftInputError('Revisa el embalaje y confirma por separado. No se modificó inventario.');
+      }
+      const body = { ok: true, message: result.message, mensaje: result.message,
+        context: { dispatch_packaging_intent: { source: 'BBC_STRUCTURED', kind: params.intencion_embalaje.tipo }, inventory_changed: false } };
+      await saveLog(db, { from, action, priority, payload: rawBody, response: body, status: 'PROCESSED' });
       return await finalizeHandledResponse(body);
     }
 
@@ -1817,7 +1843,7 @@ module.exports = async (req, res) => {
     const canPick = hasCapability(userRoles, CAPABILITIES.PRODUCTION_PICK);
     const nativeText = currentText(rawBody, {}).trim();
     const splitText = currentUserText(rawBody, {}, { allowParams: false }).trim();
-    if (canPick && isPickSplitInquiry(splitText) && ['MODO_CHARLA', 'CONFIRMAR_MATERIALES_PRODUCCION',
+    if (!hasStructuredPickIntent && canPick && isPickSplitInquiry(splitText) && ['MODO_CHARLA', 'CONFIRMAR_MATERIALES_PRODUCCION',
       'CERRAR_ORDEN_PRODUCCION', 'AJUSTAR_MATERIALES_PRODUCCION'].includes(action)) {
       const hasPickContext = await lastProcessedWorkflowAction(db, from) === 'CONFIRMAR_MATERIALES_PRODUCCION'
         && !await hasRecentReceptionContext(db, user.id, from);
@@ -1833,7 +1859,7 @@ module.exports = async (req, res) => {
         return await finalizeHandledResponse(body);
       }
     }
-    const materialReview = canPick && nativeText && nativeText === rawText.trim() && nativeText.length <= 120
+    const materialReview = !hasStructuredPickIntent && canPick && nativeText && nativeText === rawText.trim() && nativeText.length <= 120
       && ['MODO_CHARLA', 'CONFIRMAR_MATERIALES_PRODUCCION', 'CERRAR_ORDEN_PRODUCCION',
         'CONSULTAR_STOCK_MATERIA_PRIMA', 'CONSULTAR_STOCK_PRODUCTO_TERMINADO'].includes(action)
       ? await pendingPickReview(db, user.id) : null;
