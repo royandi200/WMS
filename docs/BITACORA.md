@@ -89,6 +89,15 @@ OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar co
 
 ## Registro (más reciente primero)
 
+### 2026-12-03
+- Sofía envió el inventario final (corte 30/11, conciliado por lote el 02/12): 115 filas en una
+  hoja «Inventario final» (PT 36, Doy Pack 4, Zenova 7, gomas a granel 29, insumos 39 con conteo
+  del 26/11). Formato nuevo: `validar_saldos.py` espera la hoja «Inventario» y hay que adaptarlo.
+- 11 códigos no están en el catálogo local (KSM66 x120, Vit. C x120, LB x80, 4 Doy Pack, 3 insumos);
+  verificar en producción. Sin lote: `00287-PTVV`, `00286-PTCOLV`. Sin cantidad: `000293-ETLBRES`.
+  Lotes dudosos con prefijo CM en vinagre (`2600509CM-TB`, `260620CM-TB`, `260828CM-TB`).
+- Sofía asume los pendientes de Rosa (equivalencias, OC-1-354, reporte); pidió reunión el 04/12 en la mañana.
+
 ### 2026-12-02
 
 - OP 121: «¿Qué tengo que recoger?» se clasificó como charla pese a una revisión activa
