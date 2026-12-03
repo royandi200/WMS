@@ -165,3 +165,15 @@ test('dispatch prompt keeps an ordinary declaration separate from review, discar
   assert.match(prompt, /`DESCARTAR_BORRADOR`:[^\n]+copia el mensaje actual literal y completo/iu);
   assert.match(prompt, /la confirmación final requiere un mensaje separado con el consentimiento literal/u);
 });
+
+test('D03 prompt separates reporting the physical discrepancy, checking the lot, and confirming the shipment', () => {
+  const prompt = readFileSync(resolve(__dirname, '../docs/Prompt WMS.txt'), 'utf8');
+  const line = prompt.split(/\r?\n/u).find(row => row.includes('"tipo":"REPORTAR_DISCREPANCIA"'));
+  const params = JSON.parse(line.match(/`params: (\{.*\})`/u)[1]);
+  const intent = params.intencion_embalaje;
+  assert.equal(intent.ubicacion, 'D24');
+  assert.equal(intent.lote, 'DEMO-MAPA-D24-00040-CMV');
+  assert.ok(intent.evidencia.includes(intent.lote));
+  assert.equal(Object.hasOwn(intent, 'caja_anterior'), false);
+  assert.match(prompt, /Primero va el reporte aunque diga todos los datos\.[^\n]+nunca se confirma la salida/u);
+});

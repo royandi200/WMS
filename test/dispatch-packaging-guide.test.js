@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { advanceDispatchPackaging, pendingDispatchPackagingDraft,
   parseDeclarations } = require('../api/_lib/dispatch-packaging-guide');
 const { checkedPackaging } = require('../api/_lib/dispatch-packaging');
+const { openPackagingDiscrepancy } = require('../api/_lib/dispatch-packaging-discrepancy');
 const { normalizeProductReference } = require('../api/_lib/product-references');
 
 function fixture({ draft = null, expired = false, concurrentDraft, state = 'picking', shipmentState = 'BORRADOR', picking = [
@@ -10,6 +11,7 @@ function fixture({ draft = null, expired = false, concurrentDraft, state = 'pick
   { sku: 'PRODUCTO-QA', producto: 'Producto demo', cantidad: '2.0000', unidad: 'und', lote: 'PT-B', ubicacion: 'B14' },
 ] } = {}) {
   let saved = draft;
+  let checkpoint = null;
   let writes = 0;
   const boxes = [
     { id: 11, sku: '00040-CMV', name: 'CAJA MASTER VINAGRE x 24', class: 'CAJA', alias: 'Vinagre' },
@@ -20,8 +22,29 @@ function fixture({ draft = null, expired = false, concurrentDraft, state = 'pick
   const products = boxes.map(box => ({ id: box.id, siigo_code: box.sku, nombre: box.name, alias: box.alias }));
   return {
     get saved() { return saved; },
+    get checkpoint() { return checkpoint; },
     get writes() { return writes; },
+    async beginTransaction() {},
+    async commit() {},
+    async rollback() {},
     async execute(sql, params = []) {
+      if (sql.includes('FROM despacho_embalaje_discrepancias')) {
+        return [checkpoint && checkpoint.type === params[0] && checkpoint.referenceId === params[1]
+          ? [{ estado: checkpoint.state, revision: checkpoint.revision, detalles_json: checkpoint.details }] : []];
+      }
+      if (sql.includes('SELECT estado FROM despachos WHERE id')) return [[{ estado: state }]];
+      if (sql.includes('SELECT estado FROM maquila_envios WHERE id')) return [[{ estado: shipmentState }]];
+      if (sql.includes('INSERT INTO despacho_embalaje_discrepancias')) {
+        const [type, referenceId, revision, details] = params;
+        checkpoint = { type, referenceId, state: 'PENDIENTE', revision, details: JSON.parse(details) };
+        return [{ affectedRows: 1 }];
+      }
+      if (sql.includes('UPDATE despacho_embalaje_discrepancias')) {
+        assert.equal(params[4], checkpoint.revision);
+        checkpoint = { ...checkpoint, state: 'COTEJADO', details: JSON.parse(params[0]) };
+        return [{ affectedRows: 1 }];
+      }
+      if (sql.includes('FROM despacho_embalaje_discrepancias')) return [[]];
       if (sql.includes('SELECT tipo, referencia_id, payload_json FROM despacho_embalaje_borradores')) {
         assert.match(sql, /expira_en > NOW\(\)/u);
         return [saved && !expired ? [{ payload_json: JSON.stringify(saved) }] : []];
@@ -77,7 +100,9 @@ function fixture({ draft = null, expired = false, concurrentDraft, state = 'pick
       if (sql.includes('FROM stock s')) {
         const id = Number(params[0]);
         return [[{ stock_id: id + 100, producto_id: id, lote: `L-${id}`,
-          ubicacion: 'A1', libre: 8, lote_libre: 8, vence: '2028-01-01' }]];
+          ubicacion: 'A1', libre: 8, lote_libre: 8, vence: '2028-01-01' },
+        { stock_id: id + 200, producto_id: id, lote: `L-${id}-D24`, ubicacion: 'D24',
+          ubicacion_id: 24, bodega_id: 1, libre: 2, lote_libre: 2, vence: '2028-01-01' }]];
       }
       throw new Error(`SQL inesperado: ${sql}`);
     },
@@ -96,6 +121,65 @@ function sendPackagingIntent(db, tipo, rawText, evidencia = rawText, extra = {})
   return advanceDispatchPackaging({ db, userId: 4, rawText,
     params: { intencion_embalaje: { tipo, evidencia, ...extra } } });
 }
+
+test('D03 opens a shared hold, requires a separate physical check and preserves all unaffected packaging lines', async () => {
+  const db = fixture();
+  const send = rawText => advanceDispatchPackaging({ db, userId: 4, rawText });
+  await send('Confirma el despacho ID 3Q-17');
+  await send('1 caja Vinagre y 1 tapa de caja máster');
+  const phrase = 'La caja máster de Vinagre no la saqué de A1. La tomé de D24, lote L-11-D24. La tapa sí coincide.';
+  const reported = await sendPackagingIntent(db, 'REPORTAR_DISCREPANCIA', phrase, phrase,
+    { producto: 'Vinagre', ubicacion: 'D24', lote: 'L-11-D24' });
+  assert.equal(db.checkpoint.state, 'PENDIENTE');
+  assert.match(reported.message, /quedó bloqueada/u);
+  assert.doesNotMatch(reported.message, /confirmo despacho/iu);
+  const stale = await send('confirmo despacho ID 3Q-17');
+  assert.equal(stale.packaging, undefined);
+  assert.match(stale.message, /quedó bloqueada/u);
+  await sendPackagingIntent(db, 'DESCARTAR_BORRADOR', 'Descarta el borrador de embalaje.');
+  assert.equal(db.saved, null);
+  assert.equal(db.checkpoint.state, 'PENDIENTE');
+  const reopened = await sendPackagingIntent(db, 'REVISAR_BORRADOR', 'Revisa el despacho ID 3Q-17');
+  assert.match(reopened.message, /quedó bloqueada/u);
+  assert.equal((await sendPackagingIntent(db, 'COTEJAR_PARTIDA', 'Creo que ya cotejé esa partida')).packaging, undefined);
+  assert.equal((await sendPackagingIntent(db, 'COTEJAR_PARTIDA', 'Verifica esa partida')).packaging, undefined);
+  assert.equal(db.checkpoint.state, 'PENDIENTE');
+  const previousRevision = db.checkpoint.revision;
+  await openPackagingDiscrepancy(db, { type: 'MAQUILA_3Q', referenceId: 17, userId: 5,
+    details: db.checkpoint.details });
+  assert.notEqual(db.checkpoint.revision, previousRevision);
+  const late = await sendPackagingIntent(db, 'COTEJAR_PARTIDA', 'Ya cotejé esa partida');
+  assert.match(late.message, /quedó bloqueada/u);
+  assert.equal(db.checkpoint.state, 'PENDIENTE');
+  const verified = await sendPackagingIntent(db, 'COTEJAR_PARTIDA', 'Ya cotejé esa partida');
+  assert.equal(db.checkpoint.state, 'COTEJADO');
+  assert.equal(verified.packaging, undefined);
+  assert.match(verified.message, /L-11-D24 \| D24/u);
+  assert.match(verified.message, /L-13 \| A1/u);
+  assert.doesNotMatch(verified.message, /lote L-11 \| A1/u);
+  const final = await send('confirmo despacho ID 3Q-17');
+  assert.equal(final.packaging.reviewRevision, db.checkpoint.revision);
+  assert.deepEqual(final.packaging.lines.map(line => [line.stockId, line.quantity]), [[211, 1], [113, 1]]);
+});
+
+test('D03 cannot borrow a reported lot when the physical check gives a different location or no unique stock', async () => {
+  const db = fixture();
+  const send = rawText => advanceDispatchPackaging({ db, userId: 4, rawText });
+  await send('Confirma el despacho ID 60');
+  await send('1 caja Vinagre y 1 tapa');
+  const phrase = 'Tomé la caja Vinagre de D24, lote L-11-D24.';
+  await sendPackagingIntent(db, 'REPORTAR_DISCREPANCIA', phrase, phrase,
+    { producto: 'Vinagre', ubicacion: 'D24', lote: 'L-11-D24' });
+  const partial = 'Ya cotejé que está en A1.';
+  const result = await sendPackagingIntent(db, 'COTEJAR_PARTIDA', partial, partial, { ubicacion: 'A1' });
+  assert.match(result.message, /indica juntos el lote y la ubicación/u);
+  const missing = 'Cotejé el lote AUSENTE en D24.';
+  const rejected = await sendPackagingIntent(db, 'COTEJAR_PARTIDA', missing, missing,
+    { ubicacion: 'D24', lote: 'AUSENTE' });
+  assert.match(rejected.message, /no está disponible/u);
+  assert.equal(db.checkpoint.state, 'PENDIENTE');
+  assert.equal((await send('confirmo despacho ID 60')).packaging, undefined);
+});
 
 test('typed review opens customer or 3Q picking directly without offering final consent on an empty draft', async () => {
   const scenarios = [

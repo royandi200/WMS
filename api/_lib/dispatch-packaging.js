@@ -94,6 +94,13 @@ async function consumeDispatchPackaging(conn, { type, referenceId, userId, packa
     );
     const item = rows[0];
     if (!item) throw packagingError('Una partida de embalaje ya no está disponible. Revisa el resumen; no se descontó inventario.');
+    if (packaging.reviewRevision && packaging.lines.some(expected => Number(expected.stockId) === line.stockId
+      && (Number(expected.productId) !== Number(item.producto_id) || expected.sku !== item.siigo_code
+        || expected.lot !== item.lote || expected.location !== item.ubicacion
+        || (expected.locationId != null && Number(expected.locationId) !== Number(item.ubicacion_id))
+        || (expected.warehouseId != null && Number(expected.warehouseId) !== Number(item.bodega_id))))) {
+      throw packagingError('La partida cotejada de embalaje cambió. Revisa el lote y la ubicación física; no se confirmó el despacho.');
+    }
     const [stockUpdate] = await conn.execute(
       `UPDATE stock SET cantidad = cantidad - ?, actualizado_en = NOW()
         WHERE id = ? AND cantidad - reservada >= ?`,

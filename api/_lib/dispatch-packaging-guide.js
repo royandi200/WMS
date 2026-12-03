@@ -1,5 +1,7 @@
 const { resolveProductReference } = require('./product-references');
-const { allocatePackaging } = require('./dispatch-packaging');
+const { allocatePackaging, availablePackaging } = require('./dispatch-packaging');
+const { getPackagingDiscrepancy, openPackagingDiscrepancy,
+  verifyPackagingDiscrepancy } = require('./dispatch-packaging-discrepancy');
 const { normalizeDispatchConfirmationText } = require('./dispatch-confirmation-input');
 const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields } = require('./builderbot-draft-input');
 
@@ -134,6 +136,128 @@ async function discardDraft(db, userId, draft) {
   return { message: 'Descarté el borrador del embalaje. El despacho sigue pendiente y no se modificó inventario.' };
 }
 
+function reportedValue(value, evidence, maxLength = 100) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > maxLength) return null;
+  const field = value.trim().normalize('NFC');
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_-])${escaped}(?![\\p{L}\\p{N}_-])`, 'iu');
+  return pattern.test(evidence) ? field : null;
+}
+
+function packagingReference(draft, checkpoint, text) {
+  const details = checkpoint.details;
+  const original = details.draft.lines.find(line => line.stockId === details.oldStockId);
+  const reported = details.reported || {};
+  return [`📦 *Cotejo de embalaje pendiente | despacho ID ${draftLabel(draft)}*`,
+    'La confirmación quedó bloqueada. El resumen anterior ya no es válido.',
+    ...(original ? [`Partida anterior: ${original.name} (${original.sku}) | ${original.quantity} und | lote ${original.lot} | ${original.location}.`] : []),
+    ...(reported.lot && reported.location
+      ? [`Reportaste lote ${reported.lot} en ${reported.location}. Si coincide con la etiqueta y la ubicación reales, responde «Ya cotejé esa partida».`]
+      : ['Coteja físicamente y dime el SKU o nombre de embalaje, el lote y de qué ubicación lo tomaste.']),
+    ...(text ? [text] : []),
+    'No se modificó inventario.'];
+}
+
+async function showPackagingCheckpoint(db, userId, draft, checkpoint, { picking, confirmation = false } = {}) {
+  if (checkpoint.state === 'PENDIENTE') {
+    if (draft.discrepancyRevision !== checkpoint.revision || draft.reviewShown) {
+      await saveDraft(db, userId, { ...draft, discrepancyRevision: checkpoint.revision,
+        reviewShown: false, reviewIncludesPicking: false });
+    }
+    return { message: packagingReference(draft, checkpoint).join('\n') };
+  }
+  const corrected = { ...checkpoint.details.draft, lines: checkpoint.details.packaging.lines,
+    reviewShown: true, reviewIncludesPicking: true, reviewRevision: checkpoint.revision };
+  if (confirmation && draft.reviewRevision === checkpoint.revision && draft.reviewShown && draft.reviewIncludesPicking) {
+    return { type: draft.type, referenceId: draft.referenceId, expectedQuantity: corrected.expectedQuantity,
+      packaging: { ...checkpoint.details.packaging, reviewRevision: checkpoint.revision } };
+  }
+  const message = formatPackagingReview(corrected, picking || await dispatchPicking(db, draft));
+  await saveDraft(db, userId, corrected);
+  return { message, draft: corrected };
+}
+
+async function handlePackagingDiscrepancy(db, userId, draft, text, intent) {
+  if (!draft) throw guideError('Abre el despacho por ID antes de registrar la diferencia de embalaje.');
+  checkDraftFields(intent, ['tipo', 'evidencia', 'producto', 'ubicacion', 'lote', 'lote_anterior', 'ubicacion_anterior'],
+    'La partida física admite producto, ubicación y lote, sin cambiar las cantidades.');
+  const originalText = text.trim().normalize('NFC');
+  assertDraftEvidence(originalText, intent.evidencia);
+  const evidence = intent.evidencia.trim().normalize('NFC');
+  const refs = distinctTextReferences(originalText);
+  if (refs.some(ref => !sameReference(ref, draft))) throw otherDraftError(draft);
+  const product = reportedValue(intent.producto, evidence);
+  const lot = reportedValue(intent.lote, evidence);
+  const location = reportedValue(intent.ubicacion, evidence, 40);
+  const oldLot = reportedValue(intent.lote_anterior, evidence);
+  const oldLocation = reportedValue(intent.ubicacion_anterior, evidence, 40);
+  const turn = normalize(originalText);
+  const checkpoint = await getPackagingDiscrepancy(db, draft);
+  const originalDraft = checkpoint?.details.draft || draft;
+  const lines = originalDraft.lines || [];
+  if (intent.tipo === 'REPORTAR_DISCREPANCIA') {
+    if (!lines.length || !/\b(?:no coincide\w*|diferent\w*|distint\w*|otr[oa]s?|tome|saque|recogi|lote equivocado)\b/u.test(turn)) {
+      throw guideError('Indica qué partida de embalaje no coincide con lo que tomaste. No se modificó inventario.');
+    }
+    // Open the document-level hold even if the report lacks a unique lot or location.
+    const prior = product ? lines.filter(line => normalize(line.sku) === normalize(product)
+      || normalize(line.name).includes(normalize(product))) : lines;
+    const details = { draft: originalDraft, reported: { product, lot, location, oldLot, oldLocation },
+      oldStockId: prior.length === 1 ? prior[0].stockId : null };
+    const saved = await openPackagingDiscrepancy(db, { ...draft, userId, details });
+    return showPackagingCheckpoint(db, userId, draft, saved);
+  }
+  if (!checkpoint) throw guideError('No hay una diferencia de embalaje por cotejar para este despacho.');
+  if (checkpoint.state === 'COTEJADO') return showPackagingCheckpoint(db, userId, draft, checkpoint);
+  if (draft.discrepancyRevision !== checkpoint.revision) return showPackagingCheckpoint(db, userId, draft, checkpoint);
+  const completedCheck = /(?:cotejé|verifiqué|comprobé)(?!\p{L})/iu.test(originalText)
+    || /\b(?:ya (?:coteje|verifique|comprobe)|cotejamos|verificamos|comprobamos|(?:he|hemos|esta) (?:cotejado|verificado|comprobado))\b/u.test(turn);
+  if (/[¿?]/u.test(originalText) || !completedCheck
+    || /\b(?:no|nunca|creo|quizas|tal vez|podria|cuando|si (?:coincide|resulta)|por verificar)\b/u.test(turn)) {
+    return { message: packagingReference(draft, checkpoint, 'Necesito que confirmes el cotejo físico antes de usar esa partida.').join('\n') };
+  }
+  const reported = checkpoint.details.reported;
+  const changedReference = (lot && lot !== reported.lot) || (location && normalize(location) !== normalize(reported.location));
+  const asserted = { product: product || reported.product, lot: lot || (!changedReference && reported.lot),
+    location: location || (!changedReference && reported.location) };
+  for (const [provided, grounded] of [[intent.producto, product], [intent.lote, lot], [intent.ubicacion, location],
+    [intent.lote_anterior, oldLot], [intent.ubicacion_anterior, oldLocation]]) {
+    if (provided != null && !grounded) throw guideError('Dime los datos del lote tal como aparecen en la etiqueta o la ubicación.');
+  }
+  if (!asserted.lot || !asserted.location) return { message: packagingReference(draft, checkpoint,
+    'Si se trata de una partida distinta a la reportada, indica juntos el lote y la ubicación.').join('\n') };
+  let productId;
+  if (asserted.product) {
+    const candidates = [...new Map(lines.map(line => [line.productId, { id: line.productId, sku: line.sku }])).values()];
+    productId = (await resolveBox(db, candidates, asserted.product, { approximate: false }))?.id;
+    if (!productId) return { message: packagingReference(draft, checkpoint, 'Indica un SKU de embalaje del resumen anterior.').join('\n') };
+  }
+  const targetOldLot = oldLot || reported.oldLot;
+  const targetOldLocation = oldLocation || reported.oldLocation;
+  const targets = lines.filter(line => (!productId || line.productId === productId)
+    && (!targetOldLot || line.lot === targetOldLot)
+    && (!targetOldLocation || normalize(line.location) === normalize(targetOldLocation)));
+  if (targets.length !== 1) {
+    return { message: packagingReference(draft, checkpoint,
+      'Identifica una única partida del resumen anterior por SKU, lote y ubicación anterior. No confirmes el despacho.').join('\n') };
+  }
+  const [old] = targets;
+  const sameLot = row => row.lote === asserted.lot && String(row.ubicacion).toUpperCase() === asserted.location.toUpperCase();
+  const available = (await availablePackaging(db, old.productId)).filter(sameLot);
+  const [next] = available;
+  if (available.length !== 1 || Math.min(Number(next.libre), Number(next.lote_libre)) < old.quantity) {
+    return { message: packagingReference(draft, checkpoint, `El lote ${asserted.lot} no está disponible en ${asserted.location} para ${old.quantity} und de ${old.sku}.`).join('\n') };
+  }
+  const corrected = { ...originalDraft, lines: lines.map(line => line.stockId === old.stockId ? {
+    ...old, stockId: Number(next.stock_id), warehouseId: Number(next.bodega_id), locationId: Number(next.ubicacion_id),
+    lot: next.lote, location: next.ubicacion, expires: next.vence || null,
+  } : line) };
+  const packaging = { boxesDeclared: true, lidsDeclared: true, lines: corrected.lines };
+  const saved = await verifyPackagingDiscrepancy(db, { ...draft, userId, revision: checkpoint.revision,
+    details: { ...checkpoint.details, draft: corrected, packaging, oldStockId: old.stockId } });
+  return showPackagingCheckpoint(db, userId, draft, saved);
+}
+
 async function handleDraftIntent(db, userId, draft, rawText, intent) {
   checkDraftFields(intent, ['tipo', 'evidencia'], 'Envía solo la intención y su evidencia literal.');
   assertDraftEvidence(rawText, intent.evidencia);
@@ -159,6 +283,8 @@ async function handleDraftIntent(db, userId, draft, rawText, intent) {
   // Verify picking before opening an empty draft, then load any draft opened by a competing request.
   const picking = await dispatchPicking(db, reference);
   if (!draft) draft = await saveDraft(db, userId, newDraft(reference), { openOnly: true });
+  const checkpoint = await getPackagingDiscrepancy(db, reference);
+  if (checkpoint) return showPackagingCheckpoint(db, userId, draft, checkpoint, { picking });
   return reviewPackagingDraft(db, userId, draft, { picking });
 }
 
@@ -384,6 +510,10 @@ async function preview(db, draft, picking = null) {
   draft.lines = await allocatePackaging(db, declarations);
   draft.reviewShown = true;
   draft.reviewIncludesPicking = true;
+  return formatPackagingReview(draft, picking);
+}
+
+function formatPackagingReview(draft, picking) {
   const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   const masterBoxes = draft.boxes.filter(box => /\bCAJA MASTER\b/iu.test(box.name))
     .reduce((sum, box) => sum + box.quantity, 0);
@@ -409,9 +539,14 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   let draft = await pendingDispatchPackagingDraft(db, userId);
   if (Object.hasOwn(params, 'intencion_embalaje')) {
     checkDraftFields(params, ['intencion_embalaje'], 'Envía solo la intención de embalaje, sin ID ni confirmación interpretados.');
+    if (['REPORTAR_DISCREPANCIA', 'COTEJAR_PARTIDA'].includes(params.intencion_embalaje?.tipo)) {
+      return handlePackagingDiscrepancy(db, userId, draft, rawText, params.intencion_embalaje);
+    }
     if (['REVISAR_BORRADOR', 'DESCARTAR_BORRADOR'].includes(params.intencion_embalaje?.tipo)) {
       return handleDraftIntent(db, userId, draft, rawText, params.intencion_embalaje);
     }
+    const checkpoint = draft && await getPackagingDiscrepancy(db, draft);
+    if (checkpoint) return showPackagingCheckpoint(db, userId, draft, checkpoint);
     await applyPackagingIntent(db, draft, rawText, params.intencion_embalaje);
     return reviewPackagingDraft(db, userId, draft);
   }
@@ -445,6 +580,8 @@ async function advanceDispatchPackaging({ db, userId, rawText, params = {} }) {
   }
   const ref = draft.type === 'MAQUILA_3Q' ? `3Q-${draft.referenceId}` : `${draft.referenceId}`;
   const confirmation = new RegExp(`^confirmo\\s+(?:el\\s+)?despacho\\s+(?:ID\\s+)?${ref}$`, 'iu').test(text);
+  const checkpoint = await getPackagingDiscrepancy(db, draft);
+  if (checkpoint) return showPackagingCheckpoint(db, userId, draft, checkpoint, { confirmation });
   if (confirmation && draft.pendingBoxQty == null && draft.reviewShown && draft.reviewIncludesPicking
     && draft.boxesDeclared && draft.lidsDeclared) {
     return { type: draft.type, referenceId: draft.referenceId,

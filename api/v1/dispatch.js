@@ -5,6 +5,7 @@ const { cors, requireCapability } = require('../_lib/auth');
 const { CAPABILITIES, hasCapability } = require('../_lib/capabilities');
 const { confirmImportedDispatch } = require('../_lib/dispatch-workflow');
 const { confirmOutsourcingShipment } = require('../_lib/outsourcing-workflow');
+const { getPackagingDiscrepancies } = require('../_lib/dispatch-packaging-discrepancy');
 const { pushFacturaToSiigo } = require('../_lib/siigo.invoices');
 const { workflowFlags } = require('../_lib/feature-flags');
 
@@ -123,6 +124,45 @@ async function insertDispatch(conn, {
   return dispatchId;
 }
 
+function projectPackagingReview(checkpoint) {
+  if (!checkpoint) return null;
+  if (checkpoint.state !== 'COTEJADO') return { state: checkpoint.state };
+  const text = (value) => typeof value === 'string' ? value : null;
+  const lines = checkpoint.details?.packaging?.lines;
+  return {
+    state: checkpoint.state,
+    revision: text(checkpoint.revision),
+    lines: Array.isArray(lines) ? lines.map((line) => ({
+      sku: text(line?.sku), name: text(line?.name), lot: text(line?.lot), location: text(line?.location),
+      quantity: Number.isSafeInteger(line?.quantity) ? line.quantity : null,
+    })) : null,
+  };
+}
+
+async function attachPackagingReviews(rows) {
+  const targets = new Map();
+  for (const row of rows) {
+    if (row.estado !== 'picking') continue;
+    const isOutsourcing = row.source_type === 'MAQUILA_3Q';
+    if (!isOutsourcing && !row.siigo_invoice_id) continue;
+    const type = isOutsourcing ? 'MAQUILA_3Q' : 'SIIGO';
+    const referenceId = Number(isOutsourcing ? row.source_id : row.id);
+    const key = `${type}:${referenceId}`;
+    if (!targets.has(key)) targets.set(key, { reference: { type, referenceId }, rows: [] });
+    targets.get(key).rows.push(row);
+  }
+  if (!targets.size) return;
+
+  const batch = await getPackagingDiscrepancies(
+    { execute: async (sql, params) => [await query(sql, params)] },
+    [...targets.values()].map(({ reference }) => reference)
+  );
+  for (const [key, target] of targets) {
+    const review = projectPackagingReview(batch.get(key));
+    if (review) for (const row of target.rows) row.packaging_review = review;
+  }
+}
+
 async function handleGet(req, res) {
   await requireCapability(req, CAPABILITIES.DISPATCH_READ);
   const requestedLimit = Number(req.query?.limit || 100);
@@ -232,6 +272,7 @@ async function handleGet(req, res) {
     const bDate = new Date(b.despachado_en || b.creado_en || 0).getTime();
     return bDate - aDate;
   });
+  await attachPackagingReviews(combinedRows);
   const baseTotal = new Set(rows.map((row) => row.id)).size;
   const outsourcingTotal = new Set(outsourcingRows.map((row) => row.id)).size;
   const total = baseTotal + outsourcingTotal;
@@ -372,12 +413,15 @@ async function handlePost(req, res) {
 async function handlePut(req, res) {
   const user = await requireCapability(req, CAPABILITIES.DISPATCH_CONFIRM);
   const body = req.body || {};
+  const packagingReviewRevision = typeof body.packagingReviewRevision === 'string'
+    ? body.packagingReviewRevision : undefined;
   const sourceType = String(body.source_type || '').trim().toUpperCase();
   const dispatchReference = String(body.despacho_id || body.dispatch_id || body.id || '').trim();
   if (sourceType === 'MAQUILA_3Q' || dispatchReference.startsWith('3q-')) {
     const data = await confirmOutsourcingShipment({
       shipmentId: body.source_id || dispatchReference.replace(/^3q-/i, ''),
       userId: user.id,
+      packagingReviewRevision,
     });
     return res.status(200).json({ ok: true, data: { ...data, despacho_tipo: 'MAQUILA_3Q' } });
   }
@@ -385,6 +429,7 @@ async function handlePut(req, res) {
     dispatchId: dispatchReference,
     invoiceId: body.siigo_invoice_id,
     userId: user.id,
+    packagingReviewRevision,
   });
   return res.status(200).json({ ok: true, data });
 }

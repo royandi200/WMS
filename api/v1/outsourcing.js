@@ -1,6 +1,7 @@
 const { query } = require('../_lib/db');
 const { cors, requireCapability } = require('../_lib/auth');
 const { CAPABILITIES } = require('../_lib/capabilities');
+const { getPackagingDiscrepancies } = require('../_lib/dispatch-packaging-discrepancy');
 const {
   createOutsourcingOrder,
   createOutsourcingOrderFromDocument,
@@ -9,6 +10,18 @@ const {
   confirmOutsourcingShipment,
   cancelOutsourcingShipment,
 } = require('../_lib/outsourcing-workflow');
+
+async function attachShipmentPackagingStates(shipments) {
+  if (!shipments.size) return;
+  const type = 'MAQUILA_3Q';
+  const references = [...shipments.keys()].map((id) => ({ type, referenceId: Number(id) }));
+  const batch = await getPackagingDiscrepancies({ execute: async (sql, params) => [await query(sql, params)] }, references);
+  for (const [id, shipment] of shipments) {
+    const checkpoint = batch.get(`${type}:${Number(id)}`);
+    // Maquila links to Despachos for the review; it does not need the revision or lines.
+    if (checkpoint) shipment.packaging_review = { state: checkpoint.state };
+  }
+}
 
 async function handleGet(req, res) {
   await requireCapability(req, CAPABILITIES.OUTSOURCING_READ);
@@ -91,6 +104,7 @@ async function handleGet(req, res) {
       ubicacion_origen: row.ubicacion_origen,
     });
   }
+  await attachShipmentPackagingStates(pendingMap);
   return res.status(200).json({
     ok: true,
     data: { rows, pending_shipments: [...pendingMap.values()], total: rows.length },
@@ -117,9 +131,12 @@ async function handlePost(req, res) {
     return res.status(200).json({ ok: true, data });
   }
   if (action === 'CONFIRM_SHIPMENT') {
+    const { packagingReviewRevision } = req.body || {};
     const data = await confirmOutsourcingShipment({
       shipmentId: req.body?.envio_id || req.body?.shipment_id || req.body?.numero,
       userId: user.id,
+      packagingReviewRevision: typeof packagingReviewRevision === 'string'
+        ? packagingReviewRevision : undefined,
     });
     return res.status(200).json({ ok: true, data });
   }

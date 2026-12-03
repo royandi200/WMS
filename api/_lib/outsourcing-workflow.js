@@ -5,6 +5,7 @@ const { PRODUCT_MODES } = require('./product-modes');
 const { resolveProductReference } = require('./product-references');
 const { addPreferredLocations } = require('./product-locations');
 const { documentDraftStatus } = require('./document-draft-status');
+const { resolveConfirmationPackaging } = require('./dispatch-packaging-discrepancy');
 const {
   normalizeOutsourcingOrderInput,
   normalizePurchaseOrderLinkInput,
@@ -786,7 +787,7 @@ async function cancelOutsourcingShipment({ shipmentId, userId }) {
   }
 }
 
-async function confirmOutsourcingShipment({ shipmentId, userId, packaging }) {
+async function confirmOutsourcingShipment({ shipmentId, userId, packaging, packagingReviewRevision }) {
   const shipmentReference = String(shipmentId || '').trim();
   if (!shipmentReference) throw httpError(400, 'envio_id es obligatorio');
   const conn = await createConnection();
@@ -812,6 +813,9 @@ async function confirmOutsourcingShipment({ shipmentId, userId, packaging }) {
       };
     }
     if (shipment.estado !== 'BORRADOR') throw httpError(409, `La remision esta ${shipment.estado}`);
+    const confirmedPackaging = await resolveConfirmationPackaging(conn, {
+      type: 'MAQUILA_3Q', referenceId: shipment.id, packaging, packagingReviewRevision,
+    });
     if (['COMPLETADA', 'CANCELADA'].includes(shipment.orden_estado)) {
       throw httpError(409, `La orden esta ${shipment.orden_estado}`);
     }
@@ -890,9 +894,9 @@ async function confirmOutsourcingShipment({ shipmentId, userId, packaging }) {
       );
       dispatched.push({ sku: item.sku, cantidad: quantity, lote: item.lote, ubicacion_origen: item.ubicacion, adicional: Boolean(item.es_adicional) });
     }
-    const packagingConsumed = packaging
+    const packagingConsumed = confirmedPackaging
       ? await require('./dispatch-packaging').consumeDispatchPackaging(conn,
-        { type: 'MAQUILA_3Q', referenceId: shipment.id, userId, packaging }) : [];
+        { type: 'MAQUILA_3Q', referenceId: shipment.id, userId, packaging: confirmedPackaging }) : [];
     await conn.execute(
       `UPDATE maquila_envios
           SET estado = 'CONFIRMADO', confirmado_por = ?, confirmado_en = NOW()

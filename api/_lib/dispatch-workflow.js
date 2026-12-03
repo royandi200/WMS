@@ -3,6 +3,7 @@ const { createConnection } = require('./db');
 const { workflowFlags } = require('./feature-flags');
 const { assertDispatchQuantity } = require('./dispatch-confirmation-input');
 const { consumeDispatchPackaging } = require('./dispatch-packaging');
+const { resolveConfirmationPackaging } = require('./dispatch-packaging-discrepancy');
 
 function httpError(status, message) {
   const error = new Error(message);
@@ -32,7 +33,7 @@ function buildDispatchLookup({ dispatchId, invoiceId }) {
   throw httpError(400, 'despacho_id o id_factura es obligatorio');
 }
 
-async function confirmImportedDispatch({ dispatchId, invoiceId, userId, expectedQuantity, packaging }) {
+async function confirmImportedDispatch({ dispatchId, invoiceId, userId, expectedQuantity, packaging, packagingReviewRevision }) {
   const lookup = buildDispatchLookup({ dispatchId, invoiceId });
   const conn = await createConnection();
   try {
@@ -60,6 +61,9 @@ async function confirmImportedDispatch({ dispatchId, invoiceId, userId, expected
     if (dispatch.estado !== 'picking') {
       throw httpError(409, `El despacho esta en estado ${dispatch.estado} y debe estar en picking`);
     }
+    const confirmedPackaging = await resolveConfirmationPackaging(conn, {
+      type: 'SIIGO', referenceId: dispatch.id, packaging, packagingReviewRevision,
+    });
     const [demand] = await conn.execute(
       `SELECT estado, cantidad_facturada, cantidad_reservada
        FROM despacho_demanda_items WHERE despacho_id = ? FOR UPDATE`,
@@ -127,8 +131,10 @@ async function confirmImportedDispatch({ dispatchId, invoiceId, userId, expected
       );
       dispatched.push({ sku: item.siigo_code, lote: item.lote, cantidad: quantity, saldo_lote: balance });
     }
-    const packagingConsumed = packaging
-      ? await consumeDispatchPackaging(conn, { type: 'SIIGO', referenceId: dispatch.id, userId, packaging }) : [];
+    const packagingConsumed = confirmedPackaging
+      ? await consumeDispatchPackaging(conn, {
+        type: 'SIIGO', referenceId: dispatch.id, userId, packaging: confirmedPackaging,
+      }) : [];
     await conn.execute(`UPDATE despachos SET estado = 'despachado', despachado_en = NOW() WHERE id = ?`, [dispatch.id]);
     await conn.execute(
       `UPDATE despacho_demanda_items

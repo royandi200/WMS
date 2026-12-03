@@ -17,6 +17,7 @@ function workflowHarness({ quantity = 2, completed = false, failWrite = false, f
     async execute(sql) {
       if (sql.includes('FROM despachos')) return [[{ id: 60, numero: 'DSP-QA', bodega_id: 1,
         estado: completed ? 'despachado' : 'picking', siigo_invoice_id: 'FV-QA' }]];
+      if (sql.includes('FROM despacho_embalaje_discrepancias')) return [[]];
       if (sql.includes('FROM despacho_demanda_items')) return [[{ cantidad_facturada: quantity, cantidad_reservada: quantity }]];
       if (sql.includes('FROM despacho_items')) return [[{ id: 1, producto_id: 1, lote: 'LOT-QA', ubicacion_id: 1, cantidad_sol: quantity }]];
       if (sql.includes('SELECT id, qty_current FROM lots')) return [[{ id: 'LOT-ID', qty_current: 0 }]];

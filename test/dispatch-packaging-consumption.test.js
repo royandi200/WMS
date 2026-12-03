@@ -83,3 +83,21 @@ test('sin declaración separada de cajas y tapas no se confirma el consumo', asy
       packaging: { boxesDeclared: true, lines: [] } }), /por separado/u);
   assert.deepEqual(conn.statements, []);
 });
+
+test('un cotejo vigente revalida SKU, lote, ubicación y bodega exactos antes del descuento', async () => {
+  const line = { ...packaging.lines[0], productId: 11, lot: 'LOTE-CAJA', location: 'D9',
+    locationId: 2, warehouseId: 1 };
+  for (const changed of [{ lot: 'OTRO' }, { location: 'D24' }, { locationId: 24 },
+    { warehouseId: 2 }, { sku: '00042-CMCG' }, { productId: 12 }]) {
+    const conn = fixture();
+    await assert.rejects(consumeDispatchPackaging(conn, { type: 'MAQUILA_3Q', referenceId: 20,
+      userId: 4, packaging: { ...packaging, reviewRevision: 'cotejo', lines: [{ ...line, ...changed }] } }),
+    /partida cotejada de embalaje cambió/u);
+    assert.equal(conn.statements.length, 1);
+    assert.match(conn.statements[0].sql, /FOR UPDATE/u);
+  }
+  const conn = fixture();
+  const result = await consumeDispatchPackaging(conn, { type: 'SIIGO', referenceId: 60, userId: 4,
+    packaging: { ...packaging, reviewRevision: 'cotejo', lines: [line] } });
+  assert.deepEqual(result.map(item => [item.lote, item.ubicacion, item.cantidad]), [['LOTE-CAJA', 'D9', 2]]);
+});

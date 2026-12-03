@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, ArrowRight, CheckCircle2, Download, Factory, FileText, Pencil, Plus, Save, Send, Trash2, X } from 'lucide-react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
-  confirmOutsourcingShipment,
   cancelOutsourcingShipment,
   createOutsourcingOrder,
   createOutsourcingOrderFromDocument,
@@ -116,11 +115,6 @@ export default function OutsourcingPage() {
           shipments={data.pending_shipments || []}
           loading={loading}
           canManage={canManage}
-          onConfirm={(shipment) => {
-            const approved = window.confirm(`Confirmar salida física de ${shipment.numero}. Esta acción descuenta inventario de las ubicaciones indicadas.`)
-            if (!approved) return Promise.resolve(false)
-            return run(() => confirmOutsourcingShipment(shipment.id), `Remisión ${shipment.numero} enviada a 3Q`)
-          }}
           onCancel={(shipment) => {
             const approved = window.confirm(`Cancelar ${shipment.numero} y liberar sus reservas de inventario.`)
             if (!approved) return Promise.resolve(false)
@@ -373,7 +367,7 @@ const TRACKING_COLUMNS = [['Orden 3Q', 'codigo'], ['OC', 'orden_compra_numero'],
   ['Estado', 'estado'], ['Creada', 'creado_en']]
 const sumMaterials = (row, field) => (row.materiales || []).reduce((sum, item) => sum + Number(item[field] || 0), 0)
 
-function TrackingPanel({ rows: unsortedRows, shipments, loading, canManage, onConfirm, onCancel }) {
+function TrackingPanel({ rows: unsortedRows, shipments, loading, canManage, onCancel }) {
   const { rows, sort, toggle } = useSortableRows(unsortedRows, {
     cantidad_objetivo: (row) => Number(row.cantidad_objetivo),
     cantidad_recibida: (row) => Number(row.cantidad_recibida),
@@ -394,8 +388,10 @@ function TrackingPanel({ rows: unsortedRows, shipments, loading, canManage, onCo
                 <div className="space-y-1">
                   {shipment.items.map((item, index) => <p key={`${item.sku}-${item.lote}-${index}`} className="text-xs text-muted"><span className="font-mono text-foreground">{item.sku}</span> - {item.producto}: {item.cantidad} {item.unidad || ''} | lote {item.lote} | sale de {item.ubicacion_origen}</p>)}
                   {shipment.motivo && <p className="text-xs text-yellow-400">Motivo: {shipment.motivo}</p>}
+                  {shipment.packaging_review?.state === 'PENDIENTE' && <p className="text-xs font-semibold text-yellow-400">Cotejo de embalaje pendiente. Salida bloqueada.</p>}
+                  {shipment.packaging_review?.state === 'COTEJADO' && <p className="text-xs font-semibold text-green-400">Embalaje cotejado. Revisión y confirmación en Despachos.</p>}
                 </div>
-                {canManage && <div className="flex gap-2"><a href="/despachos" className="btn-primary inline-flex flex-1 items-center justify-center gap-2"><Send size={15} /> Ver despacho pendiente</a><button type="button" title="Cancelar remisión" disabled={loading} onClick={() => onCancel(shipment)} className="inline-flex h-10 w-10 items-center justify-center border border-border text-muted hover:border-danger/50 hover:text-danger"><X size={16} /></button></div>}
+                {canManage && <div className="flex gap-2"><Link to="/despachos" className="btn-primary inline-flex flex-1 items-center justify-center gap-2"><Send size={15} className="shrink-0" /> {shipment.packaging_review?.state === 'COTEJADO' ? 'Revisar en Despachos' : 'Ver despacho pendiente'}</Link><button type="button" title="Cancelar remisión" disabled={loading} onClick={() => onCancel(shipment)} className="inline-flex h-10 w-10 shrink-0 items-center justify-center border border-border text-muted hover:border-danger/50 hover:text-danger"><X size={16} /></button></div>}
               </div>
             ))}
           </div>
