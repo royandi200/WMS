@@ -98,6 +98,9 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
   verificar en producción. Sin lote: `00287-PTVV`, `00286-PTCOLV`. Sin cantidad: `000293-ETLBRES`.
   Lotes dudosos con prefijo CM en vinagre (`2600509CM-TB`, `260620CM-TB`, `260828CM-TB`).
 - Sofía asume los pendientes de Rosa (equivalencias, OC-1-354, reporte); pidió reunión el 04/12 en la mañana.
+  El usuario no aceptó la reunión: le envió el contexto y las preguntas para que las resuelva primero.
+- Usuario: se le envía la tabla del 25/11 tal cual. Cuando Sofía devuelva las equivalencias se
+  revisa todo (incluidas las ventas desde el 26/11) y se carga el inventario.
 
 ### 2026-12-02
 
