@@ -60,8 +60,9 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
 base (falta definir acceso a MySQL; por el dashboard solo hay listados) → c) limpiar datos QA, con lista
 aprobada por el usuario → d) cargar saldos y lotes de Sofi → e) programar equivalencias y encender ventas.
-Esperando: Sofi (corte, conteo, lotes, códigos) y Rosa (tabla, SKU de OC-1-354, facturas sin despachar y
-OC por recibir al corte, frecuencia y destinatario del reporte). Groq: probar con un PDF real.
+Inventario final recibido (corte 30/11). Esperando de Sofi, que asumió lo de Rosa: dudas del archivo
+(11 códigos, 2 sin lote, 1 sin cantidad, lotes CM, filas en amarillo), tabla de equivalencias, SKU de
+OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destinatario del reporte. Groq: probar con un PDF real.
 
 1. **Códigos SIIGO ≠ SKU del WMS.** Las facturas usan códigos de SIIGO/Shopify
    (`7709771394853XX1`, `S00974`, `127` plan 2 tarros, `env-1` envío…) que nunca han tenido
