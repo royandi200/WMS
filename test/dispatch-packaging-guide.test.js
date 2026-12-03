@@ -188,9 +188,12 @@ test('zero declaration recognizes own warehouse qualification but refuses a doub
   const fragment = 'No usé cajas ni tapas de caja máster de la bodega';
   await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `Creo que ${fragment}.`, fragment));
   await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `${fragment}, todavía está por verificar.`, fragment));
+  await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `No estoy seguro. ${fragment}.`));
+  await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `${fragment}. En realidad usé una tapa.`));
+  await assert.rejects(sendPackagingIntent(db, 'SIN_EMBALAJE', `¿${fragment}?`));
   assert.equal(db.saved.lidsQuantity, 1);
   const result = await sendPackagingIntent(db, 'SIN_EMBALAJE',
-    `Me corrijo: este pedido salió con el embalaje que ya traía. ${fragment}.`, fragment);
+    `Me corrijo: este pedido salió con el embalaje que ya traía. ${fragment}.`);
   assert.match(result.message, /0 cajas[\s\S]*Tapas de caja máster\*: 0 und/u);
   assert.deepEqual(db.saved.lines, []);
   assert.equal(result.packaging, undefined);

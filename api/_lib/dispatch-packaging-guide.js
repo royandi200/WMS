@@ -247,6 +247,18 @@ function contradictsNoPackaging(before, after) {
     || /\b(?:use|usamos|utilice|utilizamos|consumi|consumimos)\s+(?:(?:las?|unas?|algunas?)\s+)?(?:cajas?|tapas?)\b/u.test(context);
 }
 
+function hasGroundedNoPackaging(text, evidence, evidenceStart) {
+  // BBC can quote a complete turn instead of just the declaration. Validate
+  // complete clauses and still use the rest of the turn to detect conflicts.
+  const candidates = [{ clause: evidence, offset: 0 },
+    ...Array.from(evidence.matchAll(/[^.!?;\r\n]+/gu), match => ({ clause: match[0], offset: match.index }))];
+  return candidates.some(({ clause, offset }) => {
+    if (!declaresNoPackaging(clause)) return false;
+    const start = evidenceStart + offset;
+    return !contradictsNoPackaging(text.slice(0, start), text.slice(start + clause.length));
+  });
+}
+
 function replacementEvidence(intent, evidence) {
   const hasPrevious = Object.hasOwn(intent, 'caja_anterior');
   const aliases = hasPrevious ? [intent.caja_nueva, intent.caja_anterior] : [intent.caja_nueva];
@@ -298,7 +310,7 @@ async function applyPackagingIntent(db, draft, rawText, intent) {
     throw guideError('La evidencia debe corresponder a palabras completas del mensaje.');
   }
   if (replace) replacementEvidence(intent, evidence);
-  else if (!declaresNoPackaging(evidence) || /[¿?]/u.test(evidence) || contradictsNoPackaging(before, after)) {
+  else if (/[¿?]/u.test(text) || !hasGroundedNoPackaging(text, evidence, start)) {
     throw guideError('Indica explícitamente que no usaste cajas ni tapas de caja máster.');
   }
   if (await assertPendingDispatch(db, draft) !== 'PENDIENTE') {
