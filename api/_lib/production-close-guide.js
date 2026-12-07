@@ -1475,7 +1475,27 @@ function guideSummary(order, draft, locationHint, { consultation = false } = {})
   if (draft.waste == null && !draft.unclassifiedWaste) missing.push('cantidad no conforme de producto terminado');
   if (draft.waste > 0 && !draft.reason) missing.push('causa del producto no conforme');
   if (draft.conforming > 0 && !draft.location) missing.push('ubicación del producto terminado');
-  if (!draft.materialsAnswered || draft.materialPending || draft.materialQueue?.length) missing.push('reposición de insumos');
+  const pending = draft.materialPending;
+  const waitingForDecision = pending?.damageReport && pending.replacementDecision == null;
+  if (pending) {
+    const name = pending.producto || pending.sku;
+    if (waitingForDecision) {
+      missing.push(pending.cantidad == null ? `cantidad dañada${name ? ` de ${name}` : ' del insumo'}`
+        : `confirmar si repusiste ${name || 'el insumo'}`);
+    } else {
+      const fields = [];
+      if (!pending.sku) fields.push('identificar el insumo');
+      if (pending.cantidad == null) fields.push('cantidad');
+      if (!pending.lote) fields.push('lote');
+      if (!pending.motivo) fields.push('motivo');
+      const replacement = `la reposición${name ? ` de ${name}` : ''}`;
+      missing.push(fields.length ? `${fields.join(' y ')} de ${replacement}` : `completar ${replacement}`);
+    }
+  }
+  if (draft.materialQueue?.length) missing.push('revisar las demás reposiciones');
+  if (!pending && !draft.materialQueue?.length && !draft.materialsAnswered) {
+    missing.push(draft.materials?.length ? 'indicar si repusiste otro insumo' : 'indicar si hubo reposición de insumos');
+  }
   if (draft.materialIssue) missing.push('aclarar un material que no se pudo registrar');
   if ((draft.materials || []).some(item => !item.lote)) missing.push('lote válido del material repuesto');
   if (draft.materialChoice) missing.push('elegir el lote del material repuesto');
@@ -1516,9 +1536,12 @@ function guideSummary(order, draft, locationHint, { consultation = false } = {})
     const lot = item.lote || `pendiente${item.loteIntentado ? ` (se rechazó ${item.loteIntentado})` : ''}`;
     captured.push(`• Partida ${index + 1} — Insumo ${item.lote ? 'repuesto' : 'en corrección'}: ${item.cantidad} ${item.unidad || ''} de ${item.producto} | Lote ${lot} | Causa: ${item.motivo}${item.loteAnterior ? ` | Lote anterior sin ratificar: ${item.loteAnterior}` : ''}`);
   }
-  if (draft.materialPending) {
-    const item = draft.materialPending;
-    captured.push(`• Insumo en curso: ${item.producto || 'sin identificar'}${item.sku ? ` (${item.sku})` : ''} | Cantidad: ${item.cantidad ?? 'pendiente'} | Lote: ${item.lote || `pendiente${item.loteIntentado ? ` (se rechazó ${item.loteIntentado})` : ''}`} | Causa: ${item.motivo || 'pendiente'}`);
+  if (pending) {
+    const label = waitingForDecision ? 'Daño anotado, reposición por confirmar' : 'Reposición anotada en el borrador';
+    const product = `${pending.producto || 'Insumo sin identificar'}${pending.sku ? ` (${pending.sku})` : ''}`;
+    const amount = pending.cantidad == null ? 'pendiente' : `${pending.cantidad} ${pending.unidad || 'und'}`;
+    const lot = pending.lote || `pendiente${pending.loteIntentado ? ` (se rechazó ${pending.loteIntentado})` : ''}`;
+    captured.push(`• ${label}: ${product} | Cantidad: ${amount} | Lote: ${lot}${pending.ubicacion ? ` | Origen: ${pending.ubicacion}` : ''} | Motivo: ${pending.motivo || 'pendiente'}`);
   }
   if (draft.materialQueue?.length) {
     captured.push(`• Después: ${draft.materialQueue.map(item => `${item.producto} (${item.sku})`).join(', ')}. Se revisarán sus lotes uno por uno.`);
