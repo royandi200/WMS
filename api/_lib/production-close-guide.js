@@ -2238,6 +2238,9 @@ async function structuredCloseMaterialIntent(input) {
   const existing = report && await pendingCloseDraft(db, userId);
   const opensDraft = Boolean(report && !recovered && !correctsPending && !correctsRegistered && !correctsReason && !completesReason && !selectsLot && !holdsQuantity && !discardsOrigin && !searchesLots && !existing?.orderId);
   const prior = opensDraft ? { orderId: closeOrderReference(rawText, params) } : await closeDraftForEdit({ ...input, params });
+  if (input.requiredDraftOrderId != null && prior.orderId !== input.requiredDraftOrderId) {
+    throw guideError('El borrador de cierre cambió. Revisa la OP antes de registrar los datos.');
+  }
   if (!prior.orderId) throw guideError('Indica el OP ID de la orden cuyo cierre quieres preparar.');
   await db.beginTransaction();
   try {
@@ -2542,7 +2545,8 @@ async function advanceCloseGuide({ db, userId, from, rawText, params = {}, impli
   rawText = closeUtterance(rawText);
   if (Object.hasOwn(params, 'ver_borrador')) return viewCloseDraft(db, userId, rawText, params);
   if (Object.hasOwn(params, 'reporte_cierre') || (params.avance_materiales && Object.hasOwn(params.avance_materiales, 'intencion'))) {
-    return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext, recoveredEnvelope, recoveredReplacementCount });
+    return structuredCloseMaterialIntent({ db, userId, rawText, params, implicitContext, requiredDraftOrderId,
+      recoveredEnvelope, recoveredReplacementCount });
   }
   if (params.editar_borrador === true) return editCloseDraft({ db, userId, from, rawText, params, implicitContext });
   const prior = await pendingCloseDraft(db, userId);

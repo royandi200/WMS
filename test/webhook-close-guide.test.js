@@ -9,6 +9,9 @@ let closeDraftUserId = 7;
 let latestStartedNotice = null;
 let latestReleasedNotice = null;
 let lastWorkflowAction = null;
+let olderWorkflowAction = null;
+let draftIsActive = true;
+let replacementDraftOnContextRead = null;
 let closeLotOptions = null;
 let closeMaterial = null;
 let inactiveCloseLocation = null;
@@ -29,7 +32,7 @@ require.cache[dbPath] = {
         if (/SELECT GET_LOCK\(/u.test(sql)) return [[{ acquired: 1 }]];
         if (/FROM usuarios u\s+LEFT JOIN roles r/u.test(sql)) return [[user]];
         if (/FROM bodegas WHERE activa = 1/u.test(sql)) return [[{ id: 1 }]];
-        if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft && closeDraftUserId === params[0]
+        if (/FROM produccion_cierre_borradores/u.test(sql)) return [closeDraft && draftIsActive && closeDraftUserId === params[0]
           ? [{ payload_json: closeDraft }] : []];
         if (dispatchPackagingDraft && /FROM despacho_embalaje_borradores/u.test(sql)) return [[{
           tipo: 'SIIGO', referencia_id: 74, payload_json: JSON.stringify(dispatchPackagingDraft),
@@ -48,8 +51,12 @@ require.cache[dbPath] = {
         if (/FROM produccion_alistamiento_revisiones/u.test(sql)) return [pickReview && pickReview.userId === params[0]
           ? [{ order_id: pickReview.orderId, huella: pickReview.hash,
             choice_json: pickReview.choice }] : []];
-        if (/SELECT action FROM webhook_logs/u.test(sql)) return [lastWorkflowAction
-          ? [{ action: lastWorkflowAction }] : []];
+        if (/SELECT action FROM webhook_logs/u.test(sql)) {
+          const extended = /INTERVAL 8 HOUR/u.test(sql);
+          const action = lastWorkflowAction || (extended ? olderWorkflowAction : null);
+          if (extended && replacementDraftOnContextRead) closeDraft = replacementDraftOnContextRead;
+          return [action ? [{ action }] : []];
+        }
         if (pickAllocations && /FROM ordenes_produccion WHERE id = \?/u.test(sql)) return [[{
           id: params[0], estado: 'APROBADA', fase: 'F0',
         }]];
@@ -77,7 +84,7 @@ require.cache[dbPath] = {
           ? [] : [{ id: 1, lpn: String(params[0]).toUpperCase(), qty_current: 100,
             status: 'DISPONIBLE', bodega_id: 1 }]];
         if (/FROM stock s JOIN ubicaciones u/u.test(sql)) return [[{
-          id: 1, ubicacion_id: 8, cantidad: 100, reservada: 0, ubicacion: 'A8',
+          id: 1, ubicacion_id: 8, cantidad: 100, reservada: 0, ubicacion: closeMaterial?.stockLocation || 'A8',
         }]];
         if (/FROM notificaciones_salida/u.test(sql)) return [/production_released/u.test(sql)
           ? (latestReleasedNotice ? [{ evento: `production_released:${latestReleasedNotice}` }] : [])
@@ -276,6 +283,88 @@ test('consultar el borrador por OP ID retoma el contexto sin modificar el borrad
     user.rol_nombre = 'admin';
     closeDraft = null;
     lastWorkflowAction = null;
+  }
+});
+
+test('OP 122: un reporte de terminado retoma un borrador vigente despues de dos horas sin confirmar el cierre', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'del producto terminado quedó una unidad conforme y ninguna quedó dañada';
+  const params = { reporte_cierre: { terminado: { conformes: 1, merma_pt: 0, evidencia: evidence } } };
+  const material = { sku: '00003-TPGG', producto: 'TAPA TARRO GRANDE GRIS x 120', unidad: 'und', cantidad: 2,
+    lote: '2026-10-07-Tapa', ubicacion: 'B12', motivo: 'mal manejo' };
+  const initial = { orderId: 122, conforming: null, waste: null, location: 'C7', materials: [material],
+    materialsAnswered: true, reviewShown: false };
+  lastWorkflowAction = null;
+  olderWorkflowAction = action;
+  closeMaterial = { sku: material.sku, nombre: material.producto, producto_id: 703, unidad: 'und', stockLocation: 'B12' };
+  try {
+    for (const voice of [undefined, evidence]) {
+      closeDraft = JSON.stringify(initial);
+      writes.length = 0;
+      const result = await invoke(action, evidence, params, evidence, true, voice);
+      assert.equal(result.body.ok, true, result.body.message);
+      assert.deepEqual(result.body.context, { inventory_changed: false, close_draft_resumed: true, close_report: true });
+      assert.deepEqual(JSON.parse(closeDraft).materials, [material]);
+      assert.equal(JSON.parse(closeDraft).conforming, 1);
+      assert.equal(JSON.parse(closeDraft).waste, 0);
+      assert.match(result.body.message, /confirmo cierre OP ID 122/u);
+      assert.ok(writes.some(({ sql }) => /INTERVAL 8 HOUR/u.test(sql) && /FROM webhook_logs/u.test(sql)));
+      assert.equal(writes.some(({ sql }) => /(?:INSERT INTO|UPDATE|DELETE FROM) (?:stock|lots|kardex|movimientos|mermas|ordenes_produccion)\b/u.test(sql)), false);
+    }
+    const prior = closeDraft;
+    const mixed = await invoke(action, evidence, { ...params, confirmar_cierre: true });
+    assert.equal(mixed.body.ok, false);
+    assert.equal(closeDraft, prior);
+    writes.length = 0;
+    const isolatedYes = await invoke(action, 'Sí');
+    assert.match(isolatedYes.body.message, /confirmo cierre OP ID 122/u);
+    assert.equal(writes.some(({ sql }) => /(?:INSERT INTO|UPDATE|DELETE FROM) (?:stock|lots|kardex|movimientos|mermas|ordenes_produccion)\b/u.test(sql)), false);
+  } finally {
+    closeDraft = null;
+    olderWorkflowAction = null;
+    closeMaterial = null;
+  }
+});
+
+test('la vigencia de un cierre no permite inferir una OP cuando cambia el flujo, la referencia o el borrador', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const evidence = 'Del producto terminado quedó una unidad conforme y ninguna quedó dañada';
+  const params = { reporte_cierre: { terminado: { conformes: 1, merma_pt: 0, evidencia: evidence } } };
+  const initial = JSON.stringify({ orderId: 122, conforming: null, waste: null, materials: [] });
+  const other = JSON.stringify({ orderId: 123, conforming: null, waste: null, materials: [] });
+  lastWorkflowAction = null;
+  try {
+    for (const [overrides, verify, expectedDraft = initial] of [
+      [{ older: 'CONFIRMAR_DESPACHO_SIIGO' }, () => invoke(action, evidence, params)],
+      [{ active: false }, () => invoke(action, evidence, params)],
+      [{ owner: 8 }, () => invoke(action, evidence, params)],
+      [{ role: 'alistador' }, () => invoke(action, evidence, params)],
+      [{}, () => invoke(action, evidence, { ...params, id_orden: 123 })],
+      [{}, () => invoke(action, `Para la OP ID 123, ${evidence}`, { ...params, id_orden: 123 })],
+      [{}, () => invoke(action, `Para la recepción OC ID 88: ${evidence}`, params)],
+      [{}, () => invoke(action, '1', { reporte_cierre: { terminado: { conformes: 1, evidencia: '1' } } })],
+      [{}, () => invoke(action, evidence, params, '')],
+      [{ replacement: other }, () => invoke(action, evidence, params), other],
+    ]) {
+      closeDraft = initial;
+      closeDraftUserId = overrides.owner ?? 7;
+      olderWorkflowAction = overrides.older ?? action;
+      draftIsActive = overrides.active ?? true;
+      replacementDraftOnContextRead = overrides.replacement ?? null;
+      user.rol_nombre = overrides.role ?? 'admin';
+      writes.length = 0;
+      const result = await verify();
+      assert.equal(result.body.ok, false, result.body.message);
+      assert.equal(closeDraft, expectedDraft);
+      assert.equal(writes.some(({ sql }) => /INSERT INTO produccion_cierre_borradores/u.test(sql)), false);
+    }
+  } finally {
+    closeDraft = null;
+    closeDraftUserId = 7;
+    olderWorkflowAction = null;
+    draftIsActive = true;
+    replacementDraftOnContextRead = null;
+    user.rol_nombre = 'admin';
   }
 });
 

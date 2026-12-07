@@ -712,7 +712,7 @@ const LOT_LOOKUP_ACTION = 'CONSULTAR_LOTES_INSUMO';
 const PICK_WORKFLOW_ACTION = 'CONFIRMAR_MATERIALES_PRODUCCION';
 const CLOSE_WORKFLOW_ACTION = 'CERRAR_ORDEN_PRODUCCION';
 
-async function lastProcessedWorkflowAction(db, from, { includeOtherWorkflows = false } = {}) {
+async function lastProcessedWorkflowAction(db, from, { includeOtherWorkflows = false, closeDraftWindow = false } = {}) {
   if (!from) return null;
   const workflowFilter = includeOtherWorkflows
     ? `action NOT IN ('MODO_CHARLA', 'UNKNOWN', '${LOT_LOOKUP_ACTION}')
@@ -725,10 +725,20 @@ async function lastProcessedWorkflowAction(db, from, { includeOtherWorkflows = f
     `SELECT action FROM webhook_logs
       WHERE from_phone = ? AND status = 'PROCESSED'
         AND ${workflowFilter}
-        AND created_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
+        AND created_at >= DATE_SUB(NOW(), INTERVAL ${closeDraftWindow ? 8 : 2} HOUR)
       ORDER BY id DESC LIMIT 1`, [from]
   );
   return rows[0]?.action || null;
+}
+
+function isUnreferencedFinishedReport(text, params) {
+  const report = params.reporte_cierre;
+  const evidence = report?.terminado?.evidencia;
+  return typeof evidence === 'string' && !Object.hasOwn(report, 'reposicion')
+    && /\b(?:productos?\s+terminados?|unidades?\s+terminadas?|conformes?)\b/iu.test(evidence)
+    && !/[¿?]/u.test(text) && !isUncertainConformingCount(text)
+    && !typedReceptionReferences(text).length && !hasDispatchIntent(text) && !isPickReviewIntent(text)
+    && closeOrderReference(text, params) === null;
 }
 
 function lotLookupError(code, message) {
@@ -1946,16 +1956,29 @@ module.exports = async (req, res) => {
     }
 
     const handleCloseDraft = async (userText, recoveredAction = null, recoveredReplacementCount = null) => {
-      const implicitContext = await lastProcessedWorkflowAction(db, from,
-        { includeOtherWorkflows: Boolean(recoveredReplacementCount) }) === action;
+      const recentAction = await lastProcessedWorkflowAction(db, from,
+        { includeOtherWorkflows: Boolean(recoveredReplacementCount) });
+      const implicitContext = recentAction === action;
       if (recoveredReplacementCount && !implicitContext) {
         throw draftInputError('Retoma el borrador de cierre antes de verificar esa cantidad. No cambié el borrador.');
       }
+      let resumedOrderId = null;
+      const transportText = currentUserText(rawBody, {}, { allowParams: false }).trim();
+      if (!recentAction && action === CLOSE_WORKFLOW_ACTION && !recoveredAction && !envelope.closeJson
+        && transportText && transportText === userText.trim() && isUnreferencedFinishedReport(transportText, params)) {
+        const draft = await pendingCloseDraft(db, user.id);
+        // The longer window only restores the context of a report, never a confirmation or a lot selection.
+        if (draft?.orderId) {
+          const lastAction = await lastProcessedWorkflowAction(db, from, { includeOtherWorkflows: true, closeDraftWindow: true });
+          if (!lastAction || lastAction === CLOSE_WORKFLOW_ACTION) resumedOrderId = draft.orderId;
+        }
+      }
       const result = await advanceCloseGuide({ db, userId: user.id, rawText: userText, params,
-        implicitContext, recoveredReplacementCount,
+        implicitContext: implicitContext || resumedOrderId !== null, requiredDraftOrderId: resumedOrderId, recoveredReplacementCount,
         recoveredEnvelope: envelope.closeJson === 'trailing-brace' });
       if (!result.message) throw draftInputError('Revisa el borrador y envía la confirmación por separado.');
       const context = { inventory_changed: false,
+        ...(resumedOrderId !== null ? { close_draft_resumed: true } : {}),
         ...(result.closeDraftViewed ? { close_draft_viewed: true } : {}),
         ...(result.closeReport ? { close_report: true } : {}),
         ...(result.materialIntent ? { close_material_intent: result.materialIntent } : {}),
