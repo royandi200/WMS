@@ -459,6 +459,20 @@ test('la aclaración de alcance no borra la reposición ni vuelve a procesar su 
       assert.match(res.body.mensaje, /quitar del borrador la reposición ya anotada.+o solo decir que no repusiste más/u);
       assert.equal(closeDraft, initial);
     }
+    const phrase = 'Revisé lo de las tapas y al final no repuse ninguna.';
+    const wrongRoute = await invoke(action, phrase, { avance_materiales: {
+      intencion: 'DECIDIR_REPOSICION', confirmacion_reposicion: false, evidencia: phrase,
+    } });
+    assert.equal(wrongRoute.body.ok, true);
+    assert.equal(wrongRoute.body.context.close_material_intent, 'ACLARAR_ALCANCE_REPOSICION');
+    assert.match(wrongRoute.body.mensaje, /quitar del borrador la reposición ya anotada.+no repusiste más/u);
+    assert.equal(closeDraft, initial);
+
+    const wrongAffirmation = await invoke(action, phrase, { avance_materiales: {
+      intencion: 'DECIDIR_REPOSICION', confirmacion_reposicion: true, evidencia: phrase,
+    } });
+    assert.equal(wrongAffirmation.body.ok, false);
+
     const mixed = await invoke(action, 'No se repusieron tapas', { editar_borrador: true, evidencia: 'No se repusieron tapas',
       aclarar: 'alcance_reposicion', avance_cierre: { material: { partida: 1, eliminar: true } } });
     assert.equal(mixed.body.ok, false);

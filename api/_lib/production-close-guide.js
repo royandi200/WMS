@@ -3,7 +3,7 @@ const { explicitReferences, referenceKey } = require('./production-order-referen
 const { recentOrderContext } = require('./production-waste-guide');
 const { ambiguousProductError, resolveProductReference } = require('./product-references');
 const { groundedCloseCorrection } = require('./production-close-correction');
-const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields } = require('./builderbot-draft-input');
+const { assertDraftEvidence, draftEvidenceSpans, checkDraftFields, clarifyDraft } = require('./builderbot-draft-input');
 
 const NUMBER_WORDS = Object.freeze({ cero: 0, ninguna: 0, ninguno: 0,
   una: 1, un: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
@@ -1838,9 +1838,13 @@ function structuredMaterialData(rawText, data, evidence, { allowSpokenOrigin = f
   return { producto, cantidad, motivo: cleanMaterialCause(cause), lote, ubicacion, spokenOrigin };
 }
 
-async function decideDamagedMaterialReplacement(db, draft, order, advance, evidence) {
+async function decideDamagedMaterialReplacement(db, draft, order, advance, evidence, { clarifyRegistered = false } = {}) {
   const pending = draft.materialPending;
   if (!pending?.sku || (!pending.damageReport && !pending.discardedOrigin) || pending.cantidad == null || pending.lote) {
+    if (clarifyRegistered && !pending && !draft.materialQueue?.length && draft.materials?.length
+      && advance.confirmacion_reposicion === false && advance.lote_reposicion == null && advance.ubicacion == null) {
+      return clarifyDraft('CERRAR_ORDEN_PRODUCCION', 'alcance_reposicion');
+    }
     throw guideError('No hay un insumo dañado pendiente de esa decisión. Revisa el borrador antes de continuar.');
   }
   const replaced = advance.confirmacion_reposicion;
@@ -2272,6 +2276,7 @@ async function structuredCloseMaterialIntent(input) {
     let recoveredOriginDiscard = false;
     let recoveredOriginVerified = false;
     let reasonAcknowledgement;
+    let clarification;
     const registeredQuantity = correctsRegistered || (correctsPending && !draft.materialPending
       && draft.materials?.length > 0 && !(report && Object.hasOwn(report, 'terminado')) && !mixed && !input.recoveredEnvelope);
     if (draft.materialPending?.quantityNeedsVerification
@@ -2311,7 +2316,8 @@ async function structuredCloseMaterialIntent(input) {
         await startLotChoice(db, draft, order, 'existing', draft.materials.findIndex(item => !item.lote));
       }
     } else if (decidesReplacement) {
-      await decideDamagedMaterialReplacement(db, draft, order, advance, evidence);
+      clarification = await decideDamagedMaterialReplacement(db, draft, order, advance, evidence,
+        { clarifyRegistered: !finished && !mixed && !input.recoveredEnvelope });
     } else if (correctsReason) {
       await correctRegisteredReplacementReason(db, draft, order, rawText, advance, evidence);
     } else if (completesReason) {
@@ -2336,11 +2342,7 @@ async function structuredCloseMaterialIntent(input) {
         && JSON.stringify(draft.materialPending) !== JSON.stringify(input.recoveredReplacementCount)) {
         throw guideError('La reposición pendiente cambió. Revisa el borrador antes de verificar su cantidad.');
       }
-      const recount = await verifyReplacementQuantity(db, draft, order, rawText, advance, evidence);
-      if (recount) {
-        await db.commit();
-        return { message: recount, draft, materialIntent: advance.intencion };
-      }
+      clarification = await verifyReplacementQuantity(db, draft, order, rawText, advance, evidence);
     } else if (discardsOrigin) {
       await discardPendingReplacementOrigin(db, draft, order, rawText, advance, evidence);
     } else if (reportsNone) {
@@ -2383,6 +2385,10 @@ async function structuredCloseMaterialIntent(input) {
         }
         await startLotChoice(db, draft, order, 'pending', null, location);
       }
+    }
+    if (clarification) {
+      await db.commit();
+      return { message: clarification, draft, materialIntent: decidesReplacement ? 'ACLARAR_ALCANCE_REPOSICION' : advance.intencion };
     }
     draft.reviewShown = (Boolean(report) || reportsReplacement || decidesReplacement || selectsLot || registeredQuantity || correctsReason || completesReason) && completeCloseDraft(draft);
     await saveDraft(db, userId, draft);
