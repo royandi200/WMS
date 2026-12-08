@@ -1944,9 +1944,7 @@ async function registeredReplacementByAlias(db, draft, order, term) {
   const skus = new Set([...lines, ...inProgress].map(item => item.sku));
   const materials = (await orderMaterials(db, order.id)).filter(item => skus.has(item.sku));
   if (!materials.length) throw guideError('No hay insumos de esa OP para corregir. No cambié el borrador.');
-  const product = await resolveProductReference(db, term, {
-    productIds: materials.map(item => item.producto_id), allowContextualPartial: true,
-  });
+  const product = await resolveReplacementMaterial(db, term, materials);
   const matching = lines.filter(item => item.sku === product.siigo_code);
   if (matching.length > 1 || (matching.length && inProgress.some(item => item.sku === product.siigo_code))) {
     throw guideError('Hay más de una reposición de ese insumo. Indica cuál partida quieres corregir; no cambié el borrador.');
@@ -2076,16 +2074,21 @@ async function searchRegisteredReplacementLots(db, draft, prior, order, rawText,
   draft.lotValidationMessage = null;
 }
 
-async function holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence) {
+async function verifyReplacementQuantity(db, draft, order, rawText, advance, evidence) {
   const pending = draft.materialPending;
-  if (!pending?.sku || (pending.cantidad == null && !pending.quantityNeedsVerification)
-    || pending.lote || (pending.damageReport && !pending.replacementDecision)) {
-    throw guideError('No hay una reposición pendiente de lote para verificar su cantidad. No cambié el borrador.');
-  }
   const { producto } = structuredMaterialData(rawText, advance, evidence);
+  const canHoldPending = pending?.sku && (pending.cantidad != null || pending.quantityNeedsVerification)
+    && !pending.lote && (!pending.damageReport || pending.replacementDecision);
   const materials = await orderMaterials(db, order.id);
   const product = await resolveReplacementMaterial(db, producto, materials);
-  if (product.siigo_code !== pending.sku) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
+  if (!canHoldPending || product.siigo_code !== pending.sku) {
+    if (draft.materials?.some(line => line.sku === product.siigo_code)) {
+      const { line, index } = await registeredReplacementByAlias(db, draft, order, product.siigo_code);
+      return `Verifica de nuevo la cantidad que repusiste de *${line.producto || line.sku}* (partida ${index + 1}). Cuando tengas el dato, dime la cantidad correcta en ${line.unidad || 'und'}. Dejé la partida y su lote sin cambios. No se modificó inventario ni se cerró la OP.`;
+    }
+    if (canHoldPending) throw guideError('Ese insumo no corresponde a la reposición pendiente. No cambié el borrador.');
+    throw guideError('No hay una reposición pendiente de lote para verificar su cantidad. No cambié el borrador.');
+  }
   if ([...(draft.materials || []), ...(draft.materialQueue || [])].some(item => item.sku === pending.sku)) {
     throw guideError('Hay más de una reposición de ese insumo. Indica cuál quieres corregir; no cambié el borrador.');
   }
@@ -2187,6 +2190,9 @@ async function structuredCloseMaterialIntent(input) {
   }
   if (selectsLot && ((report && Object.hasOwn(report, 'terminado')) || mixed || input.recoveredEnvelope)) {
     throw guideError('Elige el lote por separado, usando un número de las opciones vigentes. No cambié el borrador.');
+  }
+  if (holdsQuantity && ((report && Object.hasOwn(report, 'terminado')) || mixed)) {
+    throw guideError('Aclara el conteo de la reposición por separado. No cambié el borrador.');
   }
   if (searchesRegisteredLots && ((report && Object.hasOwn(report, 'terminado')) || mixed)) {
     throw guideError('Pide los otros lotes de esa partida en un mensaje separado. No cambié el borrador.');
@@ -2319,7 +2325,11 @@ async function structuredCloseMaterialIntent(input) {
         && JSON.stringify(draft.materialPending) !== JSON.stringify(input.recoveredReplacementCount)) {
         throw guideError('La reposición pendiente cambió. Revisa el borrador antes de verificar su cantidad.');
       }
-      await holdPendingReplacementQuantity(db, draft, order, rawText, advance, evidence);
+      const recount = await verifyReplacementQuantity(db, draft, order, rawText, advance, evidence);
+      if (recount) {
+        await db.commit();
+        return { message: recount, draft, materialIntent: advance.intencion };
+      }
     } else if (discardsOrigin) {
       await discardPendingReplacementOrigin(db, draft, order, rawText, advance, evidence);
     } else if (reportsNone) {

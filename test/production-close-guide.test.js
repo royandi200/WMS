@@ -507,6 +507,69 @@ test('buscar lotes por partida numerada conserva el lote y la ubicación hasta u
   assert.ok(db.writes.every(sql => /INSERT INTO produccion_cierre_borradores/u.test(sql)));
 });
 
+test('el buscador de lotes resuelve un alias calificado o una partida explícita sin elegir el lote', async () => {
+  const line = { sku: grayCap.sku, producto: grayCap.nombre, cantidad: 2, unidad: 'und', lote: 'LOTE-ACTUAL',
+    ubicacion: 'B12', motivo: 'rotura', validatedLotKey: '00003-TPGG|2|LOTE-ACTUAL|B12' };
+  const initialDraft = { orderId: 122, conforming: 1, waste: 0, location: 'C7',
+    materials: [line], materialsAnswered: true, reviewShown: true };
+  const replacementOptions = [{ lote: line.lote, ubicacion: 'B12', disponible: 18 },
+    { lote: 'OTRO-RACK', ubicacion: 'B11', disponible: 30 }];
+  const send = (rawText, selector, materials = [line]) => {
+    const db = fakeDb({ orderId: 122, initialDraft: { ...initialDraft, materials }, replacementOptions, extraMaterials: [grayCap] });
+    return { db, reply: advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText, params: { avance_materiales: {
+      intencion: 'BUSCAR_LOTES', ubicacion: 'B12', evidencia: rawText, ...selector,
+    } } }) };
+  };
+  for (const [rawText, selector] of [
+    ['¿Qué otro lote de las tapas grises puedo cotejar en B12?', { producto: 'tapas grises' }],
+    ['¿Qué otro lote de la partida 1 puedo revisar en B12?', { partida: 1 }],
+    ['Para la primera partida, ¿hay otros lotes en B12?', { partida: 1 }],
+  ]) {
+    const { db, reply } = send(rawText, selector);
+    const result = await reply;
+    assert.deepEqual(result.draft.materials, [line]);
+    assert.deepEqual(result.draft.materialChoice.options, []);
+    assert.match(result.message, /No encontré|No hay/u);
+    assert.doesNotMatch(result.message, /OTRO-RACK|confirmo cierre/iu);
+    assert.equal(result.params, undefined);
+    assert.equal(db.writes.length, 1);
+    assert.match(db.writes[0], /INSERT INTO produccion_cierre_borradores/u);
+  }
+  const wrongPart = send('¿Hay otro lote de la partida 1 en B12?', { partida: 2 });
+  await assert.rejects(wrongPart.reply, /qué partida/u);
+  assert.deepEqual(wrongPart.db.writes, []);
+  const ambiguous = send('¿Hay otro lote de las tapas grises en B12?', { producto: 'tapas grises' },
+    [line, { ...line, lote: 'SEGUNDO' }]);
+  await assert.rejects(ambiguous.reply, /más de una reposición/u);
+  assert.deepEqual(ambiguous.db.writes, []);
+});
+
+test('recontar una reposición ya registrada es una indicación de solo lectura', async () => {
+  const line = { sku: grayCap.sku, producto: grayCap.nombre, cantidad: 2, unidad: 'und', lote: 'LOTE-ACTUAL',
+    ubicacion: 'B12', motivo: 'rotura', validatedLotKey: '00003-TPGG|2|LOTE-ACTUAL|B12' };
+  const initialDraft = { orderId: 122, conforming: 1, waste: 0, location: 'C7',
+    materials: [line], materialsAnswered: true, reviewShown: true,
+    materialChoice: { target: 'existing', index: 0, sku: line.sku, originalLot: line.lote,
+      originalLocation: 'B12', options: [{ lote: 'OTRO', ubicacion: 'B12' }] } };
+  const db = fakeDb({ orderId: 122, initialDraft, extraMaterials: [grayCap] });
+  const send = (rawText, extra = {}) => advanceCloseGuide({ db, userId: 7, implicitContext: true, rawText,
+    params: { avance_materiales: { intencion: 'CANTIDAD_REPOSICION_POR_VERIFICAR', producto: 'tapas grises',
+      evidencia: rawText, ...extra } } });
+  for (const rawText of [
+    'No estoy seguro de cuántas tapas grises repuse. No cambies la cantidad todavía.',
+    'Voy a revisar el total de tapas grises otra vez, todavía no tengo el dato.',
+  ]) {
+    const result = await send(rawText);
+    assert.match(result.message, /Verifica de nuevo la cantidad.*partida 1/u);
+    assert.doesNotMatch(result.message, /elige lote|confirma el cierre/iu);
+    assert.deepEqual(result.draft, initialDraft);
+    assert.equal(result.params, undefined);
+  }
+  await assert.rejects(send('Todavía no tengo el dato de las tapas grises.', { cantidad: 2 }), /datos de la reposición/u);
+  await assert.rejects(send('Todavía no tengo el dato de los tarros.', { producto: 'tapas grises' }), /qué insumo/u);
+  assert.deepEqual(db.writes, []);
+});
+
 test('consultar otros lotes de la partida registrada conserva B11 y solo cambia el lote al elegir', async () => {
   const line = { sku: '00001-TPBI', producto: 'Tapas', unidad: 'und', cantidad: 2, lote: 'TPGG-2610-A',
     ubicacion: 'B11', motivo: 'se rajaron al apretarlas', validatedLotKey: '00001-TPBI|2|TPGG-2610-A|B11' };
