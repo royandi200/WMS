@@ -172,6 +172,30 @@ test('consultar un borrador por ID solo muestra el borrador vigente del mismo op
   assert.equal(db.writes.length, 0);
 });
 
+test('el resumen de solo lectura incluye las dos partidas aunque haya una revisión de lote abierta', async () => {
+  const materials = [
+    { producto: grayCap.nombre, sku: grayCap.sku, cantidad: 2, unidad: 'und', lote: 'TAPA-ACTUAL', ubicacion: 'B12', motivo: 'rotura' },
+    { producto: 'Tarro', sku: '00007-TRG', cantidad: 1, unidad: 'und', lote: 'TARRO-ACTUAL', ubicacion: 'B18', motivo: 'hundido' },
+  ];
+  const rawText = 'Muéstrame lo anotado para el cierre de la OP ID 122.';
+  for (const options of [[], [{ lote: 'TAPA-ALTERNA', ubicacion: 'B12', disponible: 20 }]]) {
+    const initialDraft = { orderId: 122, conforming: 1, waste: 0, location: 'C7', materials,
+      materialsAnswered: true, reviewShown: false, materialChoice: { target: 'existing', sku: grayCap.sku,
+        producto: grayCap.nombre, originalLot: 'TAPA-ACTUAL', ubicacion: 'B12', options } };
+    const db = fakeDb({ orderId: 122, initialDraft });
+    const initial = structuredClone(initialDraft);
+    const result = await advanceCloseGuide({ db, userId: 7, rawText, params: { ver_borrador: true, id_orden: 122 } });
+    assert.equal(result.closeDraftViewed, true);
+    assert.match(result.message, /Conformes: 1 und[\s\S]+No conformes.+0 und[\s\S]+C7/u);
+    assert.match(result.message, /Partida 1.+TAPA-ACTUAL.+rotura.+B12/u);
+    assert.match(result.message, /Partida 2.+TARRO-ACTUAL.+hundido.+B18/u);
+    assert.match(result.message, options.length ? /Sigue pendiente el cotejo/u : /No hay otros lotes/u);
+    assert.doesNotMatch(result.message, /elige lote|confirmo cierre/iu);
+    assert.deepEqual(initialDraft, initial);
+    assert.deepEqual(db.writes, []);
+  }
+});
+
 test('el LLM distingue daño de insumo y consulta por ubicación sin depender del verbo ni elegir un lote', async () => {
   const db = fakeDb({ orderId: 103, planned: 10, initialDraft: {
     orderId: 103, conforming: 8, waste: 0, wasteClassified: true, location: 'C1',

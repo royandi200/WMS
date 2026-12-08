@@ -43,6 +43,7 @@ function clarifyDraft(action, ask) {
     tipo_merma: '¿La merma corresponde al producto terminado no conforme o a un insumo?',
     ubicacion: '¿La nueva ubicación es para el producto terminado conforme o para una partida de insumo?',
     conteo_conformes: 'Cuando vuelvas a contar, ¿cuántas unidades del producto terminado quedaron conformes? No cambié el borrador ni las opciones de lote.',
+    alcance_reposicion: '¿Quieres quitar del borrador la reposición ya anotada de ese insumo, o solo decir que no repusiste más? Si quieres quitarla, indica la partida del resumen. No cambié el borrador.',
   };
   const questions = { ...common, ...byWorkflow };
   if (typeof ask !== 'string' || !Object.hasOwn(questions, ask)) {

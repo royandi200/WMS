@@ -441,6 +441,35 @@ test('una edición estructurada actualiza el cierre y vuelve a mostrar el resume
   }
 });
 
+test('la aclaración de alcance no borra la reposición ni vuelve a procesar su negación', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const initial = JSON.stringify({ orderId: 122, conforming: 1, waste: 0, location: 'C7',
+    materialsAnswered: true, reviewShown: true, materials: [
+      { sku: '00003-TPGG', producto: 'Tapas grises', cantidad: 2, lote: 'TAPA-ACTUAL', ubicacion: 'B12' },
+      { sku: '00007-TRG', producto: 'Tarro', cantidad: 1, lote: 'TARRO-ACTUAL', ubicacion: 'B18' },
+    ] });
+  closeDraft = initial;
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    for (const phrase of ['No se repusieron tapas', 'Volví a revisar y no se repuso ningún insumo']) {
+      const res = await invoke(action, phrase, { editar_borrador: true, evidencia: phrase, aclarar: 'alcance_reposicion' });
+      assert.equal(res.body.ok, true);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.match(res.body.mensaje, /quitar del borrador la reposición ya anotada.+o solo decir que no repusiste más/u);
+      assert.equal(closeDraft, initial);
+    }
+    const mixed = await invoke(action, 'No se repusieron tapas', { editar_borrador: true, evidencia: 'No se repusieron tapas',
+      aclarar: 'alcance_reposicion', avance_cierre: { material: { partida: 1, eliminar: true } } });
+    assert.equal(mixed.body.ok, false);
+    assert.equal(closeDraft, initial);
+    assert.ok(!writes.some(entry => /(?:INSERT INTO|UPDATE|DELETE FROM) (?:produccion_cierre_borradores|stock|lots|kardex|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('log 23584: una duda de conteo conserva el borrador y no recalcula las opciones de A18', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const phrase = 'No estoy seguro si salieron ocho o nueve buenas. Déjalo como está hasta que vuelva a contar.';

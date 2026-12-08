@@ -1460,11 +1460,11 @@ function quantityVerificationMessage(orderId, item) {
 }
 
 function guideSummary(order, draft, locationHint, { consultation = false } = {}) {
-  if (draft.materialPending?.quantityNeedsVerification) return quantityVerificationMessage(order.id, draft.materialPending);
-  if (draft.materialPending?.discardedOrigin) return originVerificationMessage(order.id, draft.materialPending);
-  // Igual que en alistamiento, una elección activa muestra solo sus opciones.
-  // El resumen completo se presenta después de elegir el lote y antes de cerrar.
-  if (draft.materialChoice) {
+  const choice = draft.materialChoice;
+  if (!consultation && draft.materialPending?.quantityNeedsVerification) return quantityVerificationMessage(order.id, draft.materialPending);
+  if (!consultation && draft.materialPending?.discardedOrigin) return originVerificationMessage(order.id, draft.materialPending);
+  // Las consultas muestran el borrador completo sin consumir el menú de lotes.
+  if (!consultation && choice) {
     const warning = draft.lotValidationMessage
       ? `⚠️ ${draft.lotValidationMessage}\n\n` : '';
     return `🏭 *OP ID ${order.id} — elige lote*\n\n${warning}${lotChoicePrompt(draft.materialChoice)}`;
@@ -1498,7 +1498,7 @@ function guideSummary(order, draft, locationHint, { consultation = false } = {})
   }
   if (draft.materialIssue) missing.push('aclarar un material que no se pudo registrar');
   if ((draft.materials || []).some(item => !item.lote)) missing.push('lote válido del material repuesto');
-  if (draft.materialChoice) missing.push('elegir el lote del material repuesto');
+  if (choice) missing.push(choice.options.length ? 'cotejar un lote del material repuesto' : 'resolver la revisión de lote sin alternativas');
   const readyForReview = !missing.length && draft.conforming + draft.waste > 0;
   const lines = ['🏭 *OP ID ' + order.id + ' — cierre en borrador*',
     `Producto: ${order.producto} (${order.sku})`,
@@ -1534,7 +1534,7 @@ function guideSummary(order, draft, locationHint, { consultation = false } = {})
   if (draft.unclassifiedWaste) captured.push(`• Merma sin clasificar: ${draft.unclassifiedWaste.quantity} und${draft.unclassifiedWaste.cause ? ` | Causa indicada: ${draft.unclassifiedWaste.cause}` : ''}`);
   for (const [index, item] of (draft.materials || []).entries()) {
     const lot = item.lote || `pendiente${item.loteIntentado ? ` (se rechazó ${item.loteIntentado})` : ''}`;
-    captured.push(`• Partida ${index + 1} — Insumo ${item.lote ? 'repuesto' : 'en corrección'}: ${item.cantidad} ${item.unidad || ''} de ${item.producto} | Lote ${lot} | Causa: ${item.motivo}${item.loteAnterior ? ` | Lote anterior sin ratificar: ${item.loteAnterior}` : ''}`);
+    captured.push(`• Partida ${index + 1} — Insumo ${item.lote ? 'repuesto' : 'en corrección'}: ${item.cantidad} ${item.unidad || ''} de ${item.producto} | Lote ${lot} | Causa: ${item.motivo}${item.ubicacion ? ` | Ubicación: ${item.ubicacion}` : ''}${item.loteAnterior ? ` | Lote anterior sin ratificar: ${item.loteAnterior}` : ''}`);
   }
   if (pending) {
     const label = waitingForDecision ? 'Daño anotado, reposición por confirmar' : 'Reposición anotada en el borrador';
@@ -1548,7 +1548,18 @@ function guideSummary(order, draft, locationHint, { consultation = false } = {})
   }
   lines.push('*Registrado hasta ahora*', ...(captured.length ? captured : ['• Aún no hay datos del cierre.']),
     '', ...(draft.lotValidationMessage ? [`⚠️ ${draft.lotValidationMessage}`, ''] : []),
-    `*Falta:* ${missing.length ? missing.join(', ') : 'revisar las cantidades'}.`, '', '*Siguiente paso*');
+    `*Falta:* ${missing.length ? missing.join(', ') : 'revisar las cantidades'}.`);
+  if (consultation && (choice || pending?.discardedOrigin || pending?.quantityNeedsVerification)) {
+    if (choice) {
+      const location = choice.ubicacion ? ` en ${choice.ubicacion}` : '';
+      lines.push('', choice.options.length
+        ? `Sigue pendiente el cotejo de lotes de ${choice.producto}${location}. No se seleccionó ninguna opción.`
+        : `No hay ${choice.originalLot ? 'otros lotes' : 'lotes'} de ${choice.producto}${location} para la cantidad revisada.`);
+    }
+    if (pending?.discardedOrigin) lines.push('', `Origen por verificar: se descartó ${pending.discardedOrigin}.`);
+    return [...lines, '', 'Solo consultaste el borrador; no lo edité ni cerré la orden.', 'No se modificó inventario.'].join('\n');
+  }
+  lines.push('', '*Siguiente paso*');
   if (draft.materialPending?.damageReport && draft.materialPending.replacementDecision == null) {
     if (draft.materialPending.cantidad == null) {
       lines.push(`¿Cuántas ${draft.materialPending.unidad || 'und'} de ${draft.materialPending.producto} se dañaron?`);
