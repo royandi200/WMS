@@ -484,6 +484,50 @@ test('la aclaración de alcance no borra la reposición ni vuelve a procesar su 
   }
 });
 
+test('acusar recibo de que no hubo más reposiciones conserva todas las partidas sin editar', async () => {
+  const action = 'CERRAR_ORDEN_PRODUCCION';
+  const intent = 'SIN_REPOSICION_ADICIONAL';
+  const initial = JSON.stringify({ orderId: 122, conforming: 1, waste: 0, location: 'C7', materialsAnswered: true,
+    reviewShown: true, materials: [
+      { sku: '00003-TPGG', cantidad: 2, lote: 'TAPA-ACTUAL', ubicacion: 'B12' },
+      { sku: '00007-TRG', cantidad: 1, lote: 'TARRO-ACTUAL', ubicacion: 'B18' },
+    ] });
+  const phrase = 'No repuse más tapas. Las dos tapas que ya anotaste y el tarro déjalos tal como están.';
+  const params = { avance_materiales: { intencion: intent, evidencia: phrase } };
+  closeDraft = initial;
+  lastWorkflowAction = action;
+  writes.length = 0;
+  try {
+    for (const text of ['no repuse más tapas', phrase, 'Deja las reposiciones de insumos como están, no hubo nada adicional.']) {
+      const res = await invoke(action, text, { avance_materiales: { intencion: intent, evidencia: text } });
+      assert.equal(res.body.ok, true);
+      assert.equal(res.body.context.inventory_changed, false);
+      assert.equal(res.body.context.close_material_intent, intent);
+      assert.match(res.body.mensaje, /reposiciones ya anotadas quedan tal como están/u);
+      assert.doesNotMatch(res.body.mensaje, /¿|confirmo cierre/iu);
+      assert.equal(closeDraft, initial);
+    }
+    for (const [text, invalid] of [
+      ['otro mensaje', params],
+      [phrase, { ...params, editar_borrador: true }],
+      [phrase, { avance_materiales: { ...params.avance_materiales, eliminar: true } }],
+      [phrase, { reporte_cierre: { terminado: { conformes: 1, evidencia: phrase }, reposicion: params.avance_materiales } }],
+      ['confirmo cierre OP ID 122', { avance_materiales: { intencion: intent, evidencia: 'confirmo cierre OP ID 122' } }],
+    ]) {
+      const res = await invoke(action, text, invalid);
+      assert.equal(res.body.ok, false);
+      assert.equal(closeDraft, initial);
+    }
+    closeDraft = null;
+    assert.equal((await invoke(action, phrase, params)).body.ok, false);
+    assert.equal(closeDraft, null);
+    assert.ok(!writes.some(entry => /(?:INSERT INTO|UPDATE|DELETE FROM) (?:produccion_cierre_borradores|stock|lots|kardex|ordenes_produccion)/u.test(entry.sql)));
+  } finally {
+    lastWorkflowAction = null;
+    closeDraft = null;
+  }
+});
+
 test('log 23584: una duda de conteo conserva el borrador y no recalcula las opciones de A18', async () => {
   const action = 'CERRAR_ORDEN_PRODUCCION';
   const phrase = 'No estoy seguro si salieron ocho o nueve buenas. Déjalo como está hasta que vuelva a contar.';

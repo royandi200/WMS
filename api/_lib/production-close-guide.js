@@ -2169,6 +2169,25 @@ function normalizeMixedLotLookup(rawText, params) {
   } };
 }
 
+async function acknowledgeNoAdditionalReplacements(input, advance) {
+  const { db, rawText, params } = input;
+  const error = 'Indica solo si hubo más reposiciones. Los cambios y el cierre se hacen por separado.';
+  checkDraftFields(params, ['avance_materiales', 'id_orden'], error);
+  checkDraftFields(advance, ['intencion', 'evidencia'], error);
+  if (input.recoveredEnvelope || confirmationAttempt(rawText)) throw guideError(error);
+  assertDraftEvidence(rawText, advance.evidencia);
+  const draft = await closeDraftForEdit(input);
+  if ((input.requiredDraftOrderId != null && draft.orderId !== input.requiredDraftOrderId) || !draft.materials?.length) {
+    throw guideError('No encontré reposiciones registradas para conservar en ese borrador. No cambié nada.');
+  }
+  const order = await loadOrder(db, draft.orderId);
+  if (order.estado !== 'EN_PROCESO') throw guideError('La orden ya no está en proceso. No la modifiqué.');
+  return {
+    message: 'Entendido. Las reposiciones ya anotadas quedan tal como están. No cambié el borrador ni el inventario. La OP sigue abierta.',
+    materialIntent: advance.intencion,
+  };
+}
+
 async function structuredCloseMaterialIntent(input) {
   const { db, userId, rawText } = input;
   const recovered = normalizeMixedLotLookup(rawText, input.params);
@@ -2176,6 +2195,7 @@ async function structuredCloseMaterialIntent(input) {
   const report = params.reporte_cierre;
   const finished = report?.terminado;
   const advance = report?.reposicion ?? params.avance_materiales ?? {};
+  if (advance.intencion === 'SIN_REPOSICION_ADICIONAL') return acknowledgeNoAdditionalReplacements(input, advance);
   const reportsDamage = advance.intencion === 'REPORTAR_DANO';
   const reportsReplacement = advance.intencion === 'REGISTRAR_REPOSICION';
   const decidesReplacement = advance.intencion === 'DECIDIR_REPOSICION';
