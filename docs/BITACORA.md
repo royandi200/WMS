@@ -90,6 +90,17 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
 
 ## Registro (más reciente primero)
 
+### 2026-12-15
+- Tabla de equivalencias respondida (65/65; archivo guardado el 11/12): `docs/WMS_Equivalencias_SIIGO_respondido_2026-12-11.xlsx`.
+  52 SÍ y 13 NO con corrección. La unidad gratis sí descuenta; los regalos de Creatina no.
+- Correcciones: `7709547713543PACK` = Resveratrol x60 x2; `526775` = `0023-PTTDS`; `2835000960` = `00109-PTCOL60`;
+  MagicHair y `ELVA` no mueven inventario; `2835000922` y Mentalis x60 de baja; Booster x60 ahora se llama MACA X 60.
+  `00052-MPCG` y `00014-ETPR60` se facturaron por error (debían ser `00110-PTCG120` y `00120-PTPBT60`).
+- Abierto: en los planes 127/128/129 (171 de 682 apariciones de códigos) el cliente elige los tarros; SIIGO no lo
+  trae, está en la base de confirmación y la guía de despacho. Falta definir cómo entra al WMS.
+- La respuesta anuncia un inventario con los códigos finales; el último que tenemos es el del 03/12 (corte 30/11).
+  Ese no trae `00102-PTASH60` (112 en la hoja del 30/11) y Calm Vibes x60 queda en 11 unidades.
+
 ### 2026-12-03
 - Sofía envió el inventario final (corte 30/11, conciliado por lote el 02/12): 115 filas en una
   hoja «Inventario final» (PT 36, Doy Pack 4, Zenova 7, gomas a granel 29, insumos 39 con conteo
