@@ -8,7 +8,7 @@ const mock = (file, exports) => {
   require.cache[id] = { id, filename: id, loaded: true, exports };
 };
 
-const state = { recordResult: true, cursorWrites: [], recorded: [], resolved: [] };
+const state = { items: [{ code: 'NUEVO-1', quantity: 1 }], recordResult: true, cursorWrites: [], recorded: [], resolved: [] };
 
 mock('api/_lib/db.js', {
   query: async (sql, params = []) => {
@@ -24,7 +24,7 @@ mock('api/_lib/db.js', {
 mock('api/_lib/siigo.service.js', {
   siigoGet: async (url) => {
     if (url === '/v1/invoices') return { results: [{ id: 'inv-1', name: 'FV-1-900', date: '2026-10-05', metadata: { created: '2026-10-05T11:00:00Z' } }] };
-    return { id: 'inv-1', name: 'FV-1-900', date: '2026-10-05', items: [{ code: 'NUEVO-1', quantity: 1 }], customer: { identification: '900' } };
+    return { id: 'inv-1', name: 'FV-1-900', date: '2026-10-05', items: state.items, customer: { identification: '900' } };
   },
 });
 mock('api/_lib/siigo.invoice-import.js', {
@@ -67,6 +67,17 @@ test('una factura con producto nuevo queda como novedad y no frena el cursor', a
   assert.equal(res.body.data.results[0].tracked, true);
 });
 
+test('una factura que solo trae envío o productos sin inventario se ignora sin novedad', async (t) => {
+  const items = state.items;
+  t.after(() => { state.items = items; });
+  Object.assign(state, { items: [{ code: 'env-1', quantity: 1 }, { code: 'ELVA', quantity: 1 }], cursorWrites: [], recorded: [], resolved: [] });
+  const res = await run();
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.results[0].status, 'ignored');
+  assert.equal(state.recorded.length, 0);
+  assert.equal(state.cursorWrites.length, 1);
+});
+
 test('si la novedad no se pudo registrar, el cursor no avanza para no perder la factura', async () => {
   Object.assign(state, { recordResult: false, cursorWrites: [], recorded: [] });
   const res = await run();
@@ -85,6 +96,7 @@ test('los errores se clasifican en tipos legibles con los códigos faltantes', (
   assert.deepEqual(classify('Productos no sincronizados: A-1, B-2'), { tipo: 'PRODUCTO_NO_SINCRONIZADO', codigos: ['A-1', 'B-2'] });
   assert.equal(classify('Factura FV-1 usa multiples bodegas; requiere despachos separados').tipo, 'BODEGAS_MULTIPLES');
   assert.equal(classify('Bodega SIIGO 2 no esta mapeada a BG-PPAL en WMS').tipo, 'BODEGA_NO_MAPEADA');
+  assert.equal(classify('Factura FV-1 no se puede descontar. 128: plan de tarros').tipo, 'CODIGO_BLOQUEADO');
   assert.equal(classify('algo inesperado').tipo, 'OTRO');
 });
 

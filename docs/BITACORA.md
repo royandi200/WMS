@@ -59,7 +59,7 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
 base (falta definir acceso a MySQL; por el dashboard solo hay listados) → c) limpiar datos QA, con lista
-aprobada por el usuario → d) cargar saldos y lotes de Sofi → e) programar equivalencias y encender ventas.
+aprobada por el usuario → d) cargar saldos y lotes de Sofi → e) definir planes de tarros y encender ventas (equivalencias ya programadas).
 Inventario final recibido (corte 30/11). Esperando de Sofi, que asumió lo de Rosa: dudas del archivo
 (11 códigos, 2 sin lote, 1 sin cantidad, lotes CM, filas en amarillo), tabla de equivalencias, SKU de
 OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destinatario del reporte. Groq: probar con un PDF real.
@@ -72,9 +72,9 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
    por definir, `env-1` ignorar). Además, casi todos los PT del WMS tienen stock 0: falta
    cargar inventario inicial de producto terminado o las facturas quedarán PENDIENTE_STOCK.
 2. **Importación de ventas en `main`, apagada** (`SIIGO_IMPORT_ENABLED` sin definir). Encender solo con
-   inventario cargado y equivalencias aplicadas (aún sin programar), fijando antes
+   inventario cargado (las equivalencias ya están aplicadas), fijando antes
    `SIIGO_IMPORT_START_DATE` en la fecha de corte. No encender por error: entran todas las ventas desde esa fecha.
-3. Equivalencias y combos SIIGO → SKU: programarlos cuando Rosa valide la tabla (parte del punto 1).
+3. (Hecho 15/12) Equivalencias y combos SIIGO → SKU. Falta definir los planes 127/128/129 (hoy bloqueados).
 4. (Hecho 25/11) Ignora `env-1` y revisa pendientes por turnos.
 5. Alertas de factura cambiada después de despachar: sin pantalla.
 6. Reporte stock WMS vs SIIGO (Etapa 1): comparación hecha el 09/11; falta frecuencia y destinatario.
@@ -91,6 +91,14 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
 ## Registro (más reciente primero)
 
 ### 2026-12-15
+- Equivalencias programadas (`siigo.equivalencias.js`, por cuenta de SIIGO) y aplicadas en importación, simulador y
+  conciliación. 52 códigos, 4 ignorados además del envío, y 6 bloqueados que dejan la factura completa en Novedades sin
+  reservar: planes 127/128/129, `00052-MPCG`, `00014-ETPR60` y `2835000922`. La importación sigue apagada.
+  Falta correr el simulador con datos reales en producción (requiere sesión del dashboard).
+- Sofía pide dos inventarios por razón social: el actual se factura con la antigua hasta agotarse; las OC nuevas (p. ej.
+  2.800 Resveratrol de 3Q) entran a la nueva. Propuesta sin confirmar: una bodega, cada lote marcado con su empresa, y
+  los dos SIIGO conectados a la vez con interruptor y fecha propios. Preguntas enviadas por el usuario; sin respuesta.
+  Debe estar listo antes de recibir esas 2.800, o se mezclan con el stock de la antigua.
 - Tabla de equivalencias respondida (65/65; archivo guardado el 11/12): `docs/WMS_Equivalencias_SIIGO_respondido_2026-12-11.xlsx`.
   52 SÍ y 13 NO con corrección. La unidad gratis sí descuenta; los regalos de Creatina no.
 - Correcciones: `7709547713543PACK` = Resveratrol x60 x2; `526775` = `0023-PTTDS`; `2835000960` = `00109-PTCOL60`;

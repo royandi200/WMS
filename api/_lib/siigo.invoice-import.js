@@ -3,7 +3,7 @@ const { workflowFlags } = require('./feature-flags');
 const { notifyRoles } = require('./builderbot-notifications');
 const { resolvePrimaryWarehouse } = require('./warehouses');
 const { createHash } = require('crypto');
-const { inventoryLines } = require('./siigo.invoice-lines');
+const { inventoryLines, blockedReason } = require('./siigo.invoice-lines');
 
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -338,6 +338,8 @@ async function importInvoice(invoice, userId) {
   if (!data.id || !data.name) throw httpError(400, 'Factura SIIGO sin id o nombre');
   if (data.annulled) throw httpError(409, `Factura ${data.name} anulada en SIIGO`);
   if (!data.items.length) throw httpError(400, `Factura ${data.name} sin items`);
+  const blocked = blockedReason(data.items);
+  if (blocked) throw httpError(409, `Factura ${data.name} no se puede descontar. ${blocked}`);
 
   const conn = await createConnection();
   try {

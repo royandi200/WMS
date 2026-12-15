@@ -6,7 +6,7 @@
 // SIIGO y no envía notificaciones: no llama a importInvoice.
 const { query } = require('./db');
 const { siigoGet } = require('./siigo.service');
-const { inventoryLines } = require('./siigo.invoice-lines');
+const { inventoryLines, blockedReason } = require('./siigo.invoice-lines');
 
 const PAGE_SIZE = 50;
 const MAX_PAGES = 5;
@@ -16,6 +16,8 @@ const ISSUE_TEXT = {
   YA_IMPORTADA: 'Ya existe un despacho para esta factura',
   ANTES_DEL_INICIO: 'Fecha anterior al inicio de operación: se ignora',
   SIN_ITEMS: 'La factura no tiene productos',
+  NO_MUEVE_INVENTARIO: 'Solo tiene envíos o productos que no mueven inventario: se ignora',
+  CODIGO_BLOQUEADO: 'Código que no se puede descontar: la factura iría a Novedades SIIGO',
   CLIENTE_NO_SINCRONIZADO: 'El cliente no está en el WMS: el despacho quedaría como borrador PENDIENTE_DATOS_CLIENTE',
   PRODUCTO_NO_SINCRONIZADO: 'Producto que no existe en el WMS: la factura iría a Novedades SIIGO',
   SIN_INVENTARIO_NUNCA: 'Producto que nunca ha tenido lotes en el WMS (probable servicio, envío o combo): quedaría PENDIENTE_STOCK',
@@ -139,7 +141,10 @@ async function simulateInvoices({ dateStart, dateEnd, importStart }) {
     if (invoice.annulled === true) add('ANULADA');
     if (existing) add('YA_IMPORTADA', { detalle: `${existing.numero} (${existing.estado})` });
     if (importStart && date && date < importStart) add('ANTES_DEL_INICIO');
-    if (!inventoryLines(invoice.items).length) add('SIN_ITEMS');
+    const items = inventoryLines(invoice.items);
+    if (!items.length) add(invoice.items?.length ? 'NO_MUEVE_INVENTARIO' : 'SIN_ITEMS');
+    const blocked = blockedReason(items);
+    if (blocked) add('CODIGO_BLOQUEADO', { detalle: blocked });
     if (!await customerExists(invoice.customer)) {
       add('CLIENTE_NO_SINCRONIZADO', { detalle: String(invoice.customer?.identification || invoice.customer?.id || '') });
     }
@@ -148,14 +153,15 @@ async function simulateInvoices({ dateStart, dateEnd, importStart }) {
     const missing = [];
     const services = [];
     const shortages = [];
-    for (const item of inventoryLines(invoice.items)) {
+    for (const item of items) {
       const code = String(item.code || '').trim();
       const quantity = Number(item.quantity || 0);
       const warehouse = Number(item.warehouse?.id ?? item.warehouse ?? 0) || null;
       const product = context.products.get(code);
-      lines.push({ code, descripcion: item.description || product?.nombre || '', cantidad: quantity, bodega: warehouse });
+      lines.push({ code, codigo_siigo: item.codigo_siigo || code, descripcion: item.description || product?.nombre || '', cantidad: quantity, bodega: warehouse });
       if (warehouse) warehouses.add(warehouse);
       if (warehouse && !accepted.has(warehouse)) add('BODEGA_NO_HABILITADA', { detalle: `bodega ${warehouse}` });
+      if (item.bloqueo) continue;
       if (!product) { missing.push(code); continue; }
       if (!context.everStocked.has(Number(product.id))) { services.push(code); continue; }
       const available = remainingStock.get(Number(product.id)) || 0;
@@ -176,7 +182,7 @@ async function simulateInvoices({ dateStart, dateEnd, importStart }) {
       lineas: lines,
       veredicto: issues.some(issue => issue.code === 'ANULADA') ? 'IGNORADA'
         : existing ? 'YA_IMPORTADA'
-          : issues.some(issue => issue.code === 'ANTES_DEL_INICIO') ? 'IGNORADA'
+          : issues.some(issue => ['ANTES_DEL_INICIO', 'NO_MUEVE_INVENTARIO'].includes(issue.code)) ? 'IGNORADA'
             : blocking.length ? 'CON_PROBLEMAS' : 'PASARIA',
       problemas: issues,
     });

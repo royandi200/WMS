@@ -367,6 +367,11 @@ async function reconcileCompleted(user, invoiceIds = [], cachedInvoices = new Ma
 async function importAndTrack(invoice, user) {
   try {
     validateSandboxInvoice(invoice);
+    // Solo envíos o productos que no mueven inventario: no hay nada que despachar.
+    if (invoice?.items?.length && !inventoryLines(invoice.items).length) {
+      await resolveInvoiceIssue(invoice.id, { userId: user.id }).catch(() => {});
+      return { status: 'ignored', siigo_invoice_id: invoice.id, siigo_invoice_name: invoice.name, reason: 'no_mueve_inventario' };
+    }
     await syncCustomer(invoice);
     const result = await importInvoice(invoice, user.id);
     await resolveInvoiceIssue(invoice.id, { userId: user.id }).catch(() => {});

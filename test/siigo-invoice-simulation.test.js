@@ -36,6 +36,9 @@ mock('api/_lib/siigo.service.js', {
     invoice('new', { items: [{ code: 'NUEVO', quantity: 1, warehouse: { id: 1 } }] }),
     invoice('bod', { items: [{ code: '00102-PTASH60', quantity: 0.1, warehouse: { id: 3 } }] }),
     invoice('inv-old', { items: [{ code: '00102-PTASH60', quantity: 1, warehouse: { id: 1 } }] }),
+    invoice('plan', { items: [{ code: '127', quantity: 1, warehouse: { id: 1 } }] }),
+    invoice('magic', { items: [{ code: '7709578053243', quantity: 1 }, { code: 'env-1', quantity: 1 }] }),
+    invoice('equiv', { items: [{ code: '7709547713529PACK', quantity: 2, warehouse: { id: 1 } }] }),
     invoice('nula', { annulled: true, items: [{ code: '00102-PTASH60', quantity: 1, warehouse: { id: 1 } }] }),
   ], pagination: { total_pages: 1 } }),
 });
@@ -54,6 +57,10 @@ test('el simulador clasifica cada factura real sin escribir nada', async () => {
   assert.deepEqual(codes('new'), ['PRODUCTO_NO_SINCRONIZADO']);
   assert.ok(codes('bod').includes('BODEGA_NO_HABILITADA'));
   assert.equal(byId['inv-old'].veredicto, 'YA_IMPORTADA');
+  assert.deepEqual(codes('plan'), ['CODIGO_BLOQUEADO']);
+  assert.equal(byId.magic.veredicto, 'IGNORADA');
+  assert.equal(byId.equiv.lineas[0].codigo_siigo, '7709547713529PACK');
+  assert.deepEqual(byId.equiv.problemas.map(i => i.detalle), ['00102-PTASH60: pide 4, hay 0']);
   assert.equal(byId.nula.veredicto, 'IGNORADA');
   assert.equal(requested[0].date_end, '2026-10-14', 'SIIGO excluye el día final');
   assert.equal(writes.length, 0, 'no ejecuta INSERT/UPDATE/DELETE');

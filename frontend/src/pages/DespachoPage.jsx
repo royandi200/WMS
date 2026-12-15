@@ -198,6 +198,7 @@ function DispatchTable({ rows: unsortedRows, loading, workingId, onConfirm, pend
 const ISSUE_LABELS = {
   PRODUCTO_NO_SINCRONIZADO: 'Producto que existe en SIIGO pero aún no en el WMS',
   BODEGAS_MULTIPLES: 'La factura usa varias bodegas de SIIGO',
+  CODIGO_BLOQUEADO: 'Tiene un código que no se puede descontar del inventario',
   BODEGA_NO_MAPEADA: 'La bodega de SIIGO de la factura no está habilitada en el WMS',
   COTIZACION: 'La factura no coincide con la cotización reservada',
   FACTURA_SIN_PRODUCTOS: 'La factura no tiene productos',
@@ -395,7 +396,7 @@ function InvoiceSimulation({ notify }) {
                     <td className="px-3 py-2 text-muted">{row.fecha || '-'}</td>
                     <td className="px-3 py-2 font-mono">{row.cliente || '-'}</td>
                     <td className="px-3 py-2">{row.lineas.map((line, index) => (
-                      <span key={`${line.code}-${index}`} className="block"><span className="font-mono">{line.code}</span> × {line.cantidad}{line.bodega ? ` · bod. ${line.bodega}` : ''}</span>
+                      <span key={`${line.code}-${index}`} className="block"><span className="font-mono">{line.code}</span> × {line.cantidad}{line.codigo_siigo && line.codigo_siigo !== line.code ? <span className="text-muted"> (SIIGO {line.codigo_siigo})</span> : null}{line.bodega ? ` · bod. ${line.bodega}` : ''}</span>
                     ))}</td>
                     <td className="px-3 py-2"><span className={`rounded-full px-2 py-0.5 font-semibold ${VERDICT_STYLE[row.veredicto] || ''}`}>{VERDICT_LABEL[row.veredicto] || row.veredicto}</span></td>
                     <td className="px-3 py-2 max-w-md">{row.problemas.map((issue) => (

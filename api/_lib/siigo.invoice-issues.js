@@ -45,6 +45,7 @@ function classifyImportError(message) {
       codigos: missing[1].split(',').map(code => code.trim()).filter(Boolean),
     };
   }
+  if (/no se puede descontar/iu.test(text)) return { tipo: 'CODIGO_BLOQUEADO', codigos: [] };
   if (/multiples bodegas/iu.test(text)) return { tipo: 'BODEGAS_MULTIPLES', codigos: [] };
   if (/no esta mapeada/iu.test(text)) return { tipo: 'BODEGA_NO_MAPEADA', codigos: [] };
   if (/cotizaci[oó]n/iu.test(text)) return { tipo: 'COTIZACION', codigos: [] };
