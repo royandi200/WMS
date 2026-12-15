@@ -94,7 +94,15 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
 - Equivalencias programadas (`siigo.equivalencias.js`, por cuenta de SIIGO) y aplicadas en importación, simulador y
   conciliación. 52 códigos, 4 ignorados además del envío, y 6 bloqueados que dejan la factura completa en Novedades sin
   reservar: planes 127/128/129, `00052-MPCG`, `00014-ETPR60` y `2835000922`. La importación sigue apagada.
-  Falta correr el simulador con datos reales en producción (requiere sesión del dashboard).
+- Simulador en producción, 05/10–15/12: 591 facturas, 0 pasarían. Ningún código de SIIGO quedó sin traducir. 176 tienen
+  código bloqueado (171 por planes); el resto espera inventario cargado. El cliente no sincronizado se crea al importar.
+- 14 códigos del inventario del 03/12 no están en el catálogo (última sincronización con SIIGO: 05/11): `0023-PTTDS`,
+  `0022-ASHKSM66`, `00210-PTBLA 120`, `00502-BLGMW`, `001-COLLILI`, `005503-BLGMX`, 4 Doy Pack, `CMASH-0001`,
+  `0001-KSM66`, `000292- ETLBASH` (existe sin espacio) y `00284-SEP`. Los 4 que ya se vendieron: PTTDS, COLLILI y los 2 LB.
+- En diciembre se facturaron 864 de `00205-PTCV120` y el inventario (corte 30/11) trae 16: hubo producción después del
+  corte, así que ese archivo solo no sirve para cargar. También 1.080 de `00204-PTVM120` contra 1.378.
+- Se factura por tandas (19–20/11: 168; 09/12: 16) y no hay planes desde el 26/11. Preguntar si ya facturan por la nueva
+  razón social. `00280-PTZNQUE` dice «x 2 unidades»: confirmar si descuenta 1 o 2.
 - Sofía pide dos inventarios por razón social: el actual se factura con la antigua hasta agotarse; las OC nuevas (p. ej.
   2.800 Resveratrol de 3Q) entran a la nueva. Propuesta sin confirmar: una bodega, cada lote marcado con su empresa, y
   los dos SIIGO conectados a la vez con interruptor y fecha propios. Preguntas enviadas por el usuario; sin respuesta.
