@@ -55,6 +55,10 @@ actualiza al cerrar cada bloque de trabajo (junto con el commit). Lo detallado v
 - Usuario (25/11): sin pantalla de carga de saldos; script de un solo uso, carga todo o nada, probado
   antes en una copia de la base.
 
+- Cliente (17/12): dos razones sociales, cada una con su cuenta SIIGO y los mismos códigos. Antigua: insumos, gomas y
+  producto en proceso. Nueva (factura desde el 03/11): todo el producto terminado. Sin pedidos mixtos; lo producido
+  queda en la nueva como venta entre ellas. Reemplaza lo dicho el 15/12. El material en 3Q se ve aparte, no disponible.
+
 ## Pendientes (en orden)
 
 **Plan de salida:** a) probar por WhatsApp los cambios del 23/11 (número y datos QA) → b) respaldo de la
@@ -89,6 +93,28 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
     GELATINA - CREATINA, FOS Y PROBIOTICOS» (¿00052-MPCG Creagums o 00050-MPRO Probióticos?).
 
 ## Registro (más reciente primero)
+
+### 2026-12-17
+- Inventario con corte 15/12 recibido (no está en el repo): posición, lote y vencimiento de todo el producto terminado;
+  subtotales cuadran. Reemplaza el del 30/11. Falta validarlo contra el catálogo y resolver sus dudas.
+- Propuesta sin aprobar: deducir la empresa por tipo de producto (terminado = nueva; insumo y goma = antigua) y descontar
+  ventas solo con facturas de la nueva. No encender la importación con la cuenta actual sin revisar a quién le factura.
+- Técnico: 9 lotes se repiten entre productos y `lots.lpn` es único: el cargador debe crear un lote interno por producto.
+- Sin respuesta: planes 127/128/129, despacho antes de facturar, Zenova Queen x2, API de la cuenta nueva.
+- 23/12 Sofía: vencimientos tal como el Excel (se asignan al envasar, por producto); lo marcado «dar de baja» no se
+  carga; insumos en varias posiciones se cargan como están en la maestra. Aclaró que envió una sola hoja (el archivo trae también
+  la pestaña «Cruce vs 10-12»; se toma la hoja «Inventario 15-12»). Siguen: usuario/API SIIGO nueva, datos de las
+  2.800 de 3Q, planes de tarros, despacho vs factura, Zenova x2.
+- 23/12 Sofía (respuesta completa + «INVENTARIO INICIAL INFINITY BRANDS GROUP»): la nueva arranca en 0; solo tiene
+  00202-PTRESV120 lote 660-42 (vence 12/2028): +3.177 el 18/12, -2.784 el 21/12 = 393. El inventario del 15/12 queda en
+  la antigua (lo rojo se carga en la antigua y se da de baja en la nueva). OJO: un mismo producto terminado puede estar en
+  las dos, así que la empresa NO sale del tipo de producto: hay que marcar empresa por lote. Cantidades buenas: ETVM60 790,
+  ETLBRES 1.298, SEP 0, 34FLB 8.735. Varias posiciones: lo resolvemos nosotros. Planes: tendrán código propio; el
+  descuento lo hace bodega con la guía de despacho. No se despacha sin factura. Zenova Queen x2 = 2 tarros.
+  Usuario SIIGO de la nueva en creación. Green Fit Naps sigue sin fecha (dejó «12/2027 / 12/2029»). Ofrece corte final.
+- 30/12: `scripts/saldos/validar_corte.py` valida el corte por empresa sin escribir en la base: 114 filas listas,
+  1 error (Green Fit Naps sin código). `api/_lib/companies.js` crea `lots.empresa` (lo existente queda en la antigua).
+  Falta usarla en recepción, producción y despachos, y la ubicación de 3Q.
 
 ### 2026-12-15
 - Equivalencias programadas (`siigo.equivalencias.js`, por cuenta de SIIGO) y aplicadas en importación, simulador y
