@@ -33,12 +33,12 @@ def fecha(v):
 
 def hoja(libro, prefijo):
     for nombre in libro.sheetnames:
-        if nombre.lower().startswith(prefijo):
+        if nombre.lower().startswith((prefijo, 'saldos')):
             return libro[nombre]
     return None
 
 
-def leer_antigua(libro, errores, avisos):
+def leer_antigua(libro, errores, avisos, correcciones=True):
     s = hoja(libro, 'inventario')
     if s is None:
         errores.append('Antigua: no hay hoja «Inventario…»'); return []
@@ -60,7 +60,8 @@ def leer_antigua(libro, errores, avisos):
                           lote=texto(r[2]), vencimiento=fecha(r[3]), posiciones=posiciones,
                           cantidad=float(cant), observacion=texto(r[8])))
     # Correcciones confirmadas: deben caer en una sola fila por código.
-    for codigo, valor in CORRECCIONES.items():
+    # Solo para el corte del 15/12: los cortes posteriores ya traen las cantidades buenas.
+    for codigo, valor in (CORRECCIONES.items() if correcciones and '15-12' in s.title else ()):
         coinciden = [f for f in filas if f['codigo'] == codigo]
         if len(coinciden) != 1:
             avisos.append(f'Corrección {codigo}: {len(coinciden)} filas en la hoja; no se aplicó'); continue
@@ -75,6 +76,9 @@ def leer_nueva(libro, errores):
     if s is None:
         errores.append('Nueva: no hay hoja «Inventario»'); return []
     filas = []
+    formato_corte = any(texto(c.value).startswith('Cantidad') for fila in s.iter_rows(max_row=8) for c in fila)
+    if formato_corte:  # mismo formato que la antigua (corte del 30/12 en adelante)
+        return [dict(f, empresa='NUEVA') for f in leer_antigua(libro, errores, [], correcciones=False)]
     for i, r in enumerate(s.iter_rows(values_only=True), 1):
         r = list(r) + [None] * 8
         codigo, stock = texto(r[0]), r[7]
@@ -110,6 +114,8 @@ def validar(filas, errores, avisos):
             e('producto o materia prima sin lote'); continue
         if es_producto and not f['vencimiento']:
             e(f'lote {f["lote"]} sin vencimiento'); continue
+        if re.search(r'no conforme|baja', f['observacion'], re.I):
+            avisos.append(f'{f["codigo"]} lote {f["lote"]}: «{f["observacion"]}» — se carga bloqueado, no disponible')
         if f['vencimiento'] and f['vencimiento'] < dt.date.today():
             avisos.append(f'{f["codigo"]} lote {f["lote"]}: vencido ({f["vencimiento"]})')
         posicion = f['posiciones'][0] if f['posiciones'] else None
@@ -130,7 +136,8 @@ def validar(filas, errores, avisos):
             vistos[clave]['cantidad'] += f['cantidad']; continue
         fila = dict(empresa=f['empresa'], codigo=f['codigo'], lote_proveedor=f['lote'] if tiene_lote else None,
                     lote=interno, vencimiento=f['vencimiento'].isoformat() if f['vencimiento'] else None,
-                    ubicacion=posicion, cantidad=f['cantidad'], fila=f['fila'])
+                    ubicacion=posicion, cantidad=f['cantidad'], fila=f['fila'],
+                    estado='CUARENTENA' if re.search(r'no conforme|baja', f['observacion'], re.I) else 'DISPONIBLE')
         vistos[clave] = fila
         listas.append(fila)
     return listas

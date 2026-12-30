@@ -115,6 +115,9 @@ OC-1-354, facturas sin despachar y OC por recibir al corte, frecuencia y destina
 - 30/12: `scripts/saldos/validar_corte.py` valida el corte por empresa sin escribir en la base: 114 filas listas,
   1 error (Green Fit Naps sin código). `api/_lib/companies.js` crea `lots.empresa` (lo existente queda en la antigua).
   Falta usarla en recepción, producción y despachos, y la ubicación de 3Q.
+- 30/12 Sofía envió el corte final al 30/12, un archivo por empresa. El validador lo lee sin errores: 125 filas.
+  Green Fit Naps ya tiene código (000298-PTGFNAPS60, vence 12/2027). Lo de baja y no conforme se carga bloqueado.
+  Por definir al cargar: ubicaciones ECOMMERCE, PLANTA e IMPOGRUP; Naps «en proceso»; código nuevo 00288-VINI.
 
 ### 2026-12-15
 - Equivalencias programadas (`siigo.equivalencias.js`, por cuenta de SIIGO) y aplicadas en importación, simulador y
